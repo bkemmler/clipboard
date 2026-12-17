@@ -1,5 +1,6 @@
-# Session logs, local tool settings, backups and release zips stay local
+# Session logs, local tool settings, backups, release zips and built packages stay local
 sessions/
+dist/
 .claude/
 __pycache__/
 *.bak

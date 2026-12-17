@@ -1,7 +1,7 @@
 # Clipboard
 
-Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.11.0
-(milestone 3, operation, see `REQUIREMENTS.md`).
+Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.12.0
+(milestone 3, operation, plus packages; see `REQUIREMENTS.md`).
 
 ## Purpose
 
@@ -10,7 +10,36 @@ other formats the source application offers) and keeps the last 500 entries
 plus any pinned ones. A global hotkey opens the history at the mouse pointer;
 Enter pastes the selected entry straight into the application you were working in.
 
-## Requirements
+## Installation from a release
+
+Download the files from the **Releases** page of
+https://github.com/bkemmler/clipboard.
+
+**Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
+
+```bash
+sudo apt install ./clipboard_0.12.0_all.deb
+```
+
+Then start **Clipboard** from the menu or run `clipboard`. Updates: install the
+newer `.deb` the same way. Remove with `sudo apt remove clipboard` (your
+history and settings stay in your home folder).
+
+**macOS on Apple Silicon** (`Clipboard-<version>.dmg`, Python and Qt included):
+
+1. Open the `.dmg` and drag **Clipboard** onto **Applications**.
+2. The app is not signed by a registered Apple developer, so macOS blocks the
+   first start ("cannot be verified" or "is damaged"). Allow it once with
+   `xattr -dr com.apple.quarantine /Applications/Clipboard.app` in Terminal,
+   or start it, then click **Open Anyway** in System Settings > Privacy &
+   Security.
+3. Allow **Accessibility** and **Input Monitoring** for **Clipboard** in System
+   Settings > Privacy & Security, then quit Clipboard from the tray and start
+   it again.
+4. After each update macOS treats the app as new: remove Clipboard from both
+   lists with the minus button and allow it again.
+
+## Requirements (running from source)
 
 - Python 3.9 or newer
 - PyQt6, plus pynput on Linux and pyobjc on macOS
@@ -39,9 +68,9 @@ user: starting the app again opens the window of the running one and exits.
 To start Clipboard at login, tick **Start at login** in the settings dialog. The
 app writes `~/.config/autostart/clipboard.desktop` (Linux) or
 `~/Library/LaunchAgents/local.clipboard.plist` (macOS) with the Python and
-script path it was started from (and `--db` if given), and removes the file
-when you untick it. After moving the script or the virtual environment, untick
-and tick it again. The window also opens after login. macOS: started at login,
+script path it was started from, or the path of the macOS app (and `--db` if
+given), and removes the file when you untick it. After moving the script, the
+virtual environment or the app, untick and tick it again. The window also opens after login. macOS: started at login,
 Python itself may need the Accessibility permission (not tested yet).
 
 ### Picker
@@ -167,6 +196,27 @@ automatically. The database of the predecessor ClipHistory 0.1.0
 - Wayland sessions are not supported.
 
 ## Repository maintenance
+
+### Publishing a release
+
+`.github/workflows/release.yml` runs when a version tag is pushed. It runs the
+self-test on Debian 13 and macOS 14, builds the Debian package
+(`packaging/build-deb.sh`) and the macOS app (`packaging/build-mac.sh`) and
+attaches both to a new GitHub release. The tag must match `VERSION` in
+`clipboard.py`, otherwise the run stops.
+
+```bash
+git tag v0.12.0
+git push origin v0.12.0
+```
+
+Watch the run under **Actions** on GitHub. Both scripts also work locally and
+write to `dist/` (the macOS one needs `pip install PyQt6
+pyobjc-framework-Quartz pyinstaller`). The macOS app gets an ad-hoc signature
+only; signing with a Developer ID and notarizing needs an Apple developer
+account.
+
+### Locking down the repository
 
 `github-lockdown.sh` restricts the GitHub repository to its owner and protects
 the default branch. Run it once; running it again only updates the rule.

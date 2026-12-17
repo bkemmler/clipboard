@@ -1,7 +1,7 @@
 # Clipboard - Requirements Specification
 
-Version 1.1, 2026-12-17. Status: agreed. Implementation status as of
-Clipboard 0.11.0.
+Version 1.2, 2026-12-17. Status: agreed. Implementation status as of
+Clipboard 0.12.0.
 
 ## 1. Purpose
 
@@ -115,7 +115,9 @@ Notes on 🟡 (Debian):
 - O2: creating and removing the autostart file is tested; logging out and in
   has not been tried.
 - O5: the README describes both installs; a fresh install following only the
-  README has not been done.
+  README has not been done. Since 0.12.0 GitHub also builds ready packages on
+  each version tag (Debian `.deb`, macOS `.app` in a `.dmg`, see W2); the
+  `.deb` is built locally, the first run on GitHub is not checked yet.
 - O6: measured without a display (review of milestone 3): 0.05 to 0.10 s with
   500 entries. Not measured on the X11 desktop.
 - O7: measured without a display: 0.004 % CPU over 30 s idle. Not observed in
@@ -125,12 +127,13 @@ Notes on 🟡 (Debian):
 
 ## 5. Wishes for later versions
 
-None of the wishes is started yet.
+Only W2 is started (🟡: built by GitHub Actions since 0.12.0, ad-hoc signed,
+not tested on a Mac yet).
 
 | ID  | Wish |
 |-----|------|
 | W1  | Windows 11 portable build: one folder, data stored next to the executable. |
-| W2  | Packaged macOS application (`.app`), so that the Accessibility permission belongs to the application itself. |
+| W2  | 🟡 Packaged macOS application (`.app`), so that the Accessibility permission belongs to the application itself. |
 | W3  | Exclude selected applications from recording. |
 | W4  | Encrypt the database. |
 | W5  | Fixed text snippets. |
@@ -144,9 +147,11 @@ None of the wishes is started yet.
 - On macOS the clipboard is polled, because the system offers no change
   notification to background applications.
 - On macOS the Accessibility permission is attached to the Python interpreter
-  while the application runs from source.
-- PyQt6 is licensed under the GPL. This is uncritical for private use and must
-  be reviewed before any distribution.
+  while the application runs from source. The packaged app is only ad-hoc
+  signed: macOS warns on the first start and asks for the permissions again
+  after each update. A Developer ID signature would remove both.
+- PyQt6 is licensed under the GPL. Clipboard is published under the GPL v3 in a
+  public repository, so the packages may bundle PyQt6.
 
 ## 7. Milestones
 

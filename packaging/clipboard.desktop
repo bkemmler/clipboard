@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Clipboard
+Comment=Clipboard history with a global hotkey
+Exec=clipboard
+Icon=edit-paste
+Terminal=false
+Categories=Utility;

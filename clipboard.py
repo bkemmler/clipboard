@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS).
 
-Version: 0.11.0
+Version: 0.12.0
 Changelog:
+  0.12.0 2026-12-17  Packages: start at login also works from the macOS app (PyInstaller), which is
+                     its own executable. Debian package and macOS app are built by GitHub Actions.
   0.11.0 2026-12-17  Review fixes M3: a non-numeric value in settings.ini falls back to the default
                      instead of stopping the app, picker opens faster (uniform row sizes, O6),
                      autostart Exec line escaped and keeps --db, instance socket in the private
@@ -63,7 +65,7 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox,
                              QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QSpinBox, QSplitter,
                              QStackedWidget, QStyle, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -610,8 +612,9 @@ def set_autostart(on, path=None, db=None):
             os.remove(path)
         log.info("Autostart off")
         return
-    # same interpreter, script and database as this start
-    command = [sys.executable, os.path.abspath(__file__)] + (["--db", os.path.abspath(db)] if db else [])
+    # same interpreter, script and database as this start; a packaged app (PyInstaller) is its own executable
+    program = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+    command = program + (["--db", os.path.abspath(db)] if db else [])
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if MAC:
         with open(path, "wb") as f:
