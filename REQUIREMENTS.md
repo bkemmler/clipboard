@@ -1,7 +1,7 @@
 # Clipboard - Requirements Specification
 
-Version 1.2, 2026-12-17. Status: agreed. Implementation status as of
-Clipboard 0.12.0.
+Version 1.3, 2026-12-18. Status: agreed. Implementation status as of
+Clipboard 0.13.0. New in 1.3: renaming entries (P11) and a modern look (P12).
 
 ## 1. Purpose
 
@@ -84,9 +84,15 @@ line; accepted by the author.
 | P8  | The list shows one line per entry: start of the text or thumbnail with dimensions, a type icon, and the time of capture. | Visual check with text, image, file and raw entries. | ✅ ⬜ |
 | P9  | A preview pane next to the list shows the selected entry completely: text scrollable, image fitted, file paths for files, the list of formats for application-specific data. | Select one entry of each kind. | ✅ ⬜ |
 | P10 | The history window remains reachable from the tray icon (menu bar icon on macOS). On macOS the application runs without a Dock icon where possible; a Dock icon is acceptable in version 1. | Open the window from the tray on both platforms. | ✅ ⬜ |
+| P11 | An entry can be renamed with F2 or the context menu, inline in its line: Enter saves, Esc cancels. The name has at most 100 characters on one line, surrounding blanks are removed; an empty name restores the automatic text. The name replaces the start of the text in the list (bold); the preview still shows the content. Pasting always uses the content. The search finds name and content. Copying the same content again keeps the name. A name does not protect from removal (pinning does). Databases of older versions are upgraded. | Rename an entry, paste it (the content arrives), search for the name, copy the content again (the name stays), clear the name (the text returns), restart (the name stays). | 🟡 ⬜ |
+| P12 | Modern look (planned for 0.14.0): follows the system light/dark setting and accent colour; rounded, clean styling; two-line rows (bold name or first line, grey snippet or image size or path below, thumbnail or type icon left, time, ★ and Alt+1 to 9 right), 8 to 10 rows visible; own application icon for tray, Debian menu and macOS app. The window frame stays. | Visual check in light and dark mode on both platforms; O6 still met; keyboard operation and pasting unchanged. | ⬜ ⬜ |
 
 Note P1: the hotkey is configurable on Linux; on macOS it is fixed to
 Cmd+Shift+V in version 0.11.0.
+
+Note P11: covered by the self-test; the manual check on the desktop is open.
+Not part of P11 and P12: editing the content (W6), a frameless window, a
+compact view, pinning named entries automatically.
 
 ### 4.4 Protection of sensitive content
 

@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS).
 
-Version: 0.12.0
+Version: 0.13.0
 Changelog:
+  0.13.0 2026-12-17  Rename entries: F2 or "Rename..." in the context menu edits the name in the row
+                     (Enter saves, Esc cancels, empty name shows the preview again). The name is shown
+                     in bold, found by the search, kept on re-copy and never changes what is pasted.
+                     New database column "name", older databases are upgraded.
   0.12.0 2026-12-17  Packages: start at login also works from the macOS app (PyInstaller), which is
                      its own executable. Debian package and macOS app are built by GitHub Actions.
   0.11.0 2026-12-17  Review fixes M3: a non-numeric value in settings.ini falls back to the default
@@ -61,11 +65,11 @@ from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QSe
                           QTimer, QUrl, pyqtSignal)
 from PyQt6.QtGui import QColor, QCursor, QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit,
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit,
                              QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QSpinBox, QSplitter,
-                             QStackedWidget, QStyle, QSystemTrayIcon, QVBoxLayout, QWidget)
+                             QStackedWidget, QStyle, QStyledItemDelegate, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -78,6 +82,7 @@ MAC = sys.platform == "darwin"
 HOTKEY = "<cmd>+<shift>+v" if MAC else "<cmd>+v"
 # shortcut: fixed wait for the previous app to regain focus, make it a setting if slow machines miss pastes
 PASTE_DELAY_MS = 150
+MAX_NAME = 100  # characters of an entry name (rename)
 PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V. To turn it on, allow "
               "Accessibility and Input Monitoring for the program that runs Clipboard in System Settings > "
               "Privacy & Security, then restart Clipboard." if MAC else
@@ -105,13 +110,16 @@ def open_db(path):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS items(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, hash TEXT UNIQUE,
-            text TEXT, thumb BLOB, label TEXT, pinned INTEGER NOT NULL DEFAULT 0);
+            text TEXT, thumb BLOB, label TEXT, pinned INTEGER NOT NULL DEFAULT 0, name TEXT);
         CREATE TABLE IF NOT EXISTS formats(
             item_id INTEGER REFERENCES items(id) ON DELETE CASCADE, mime TEXT, data BLOB);
         CREATE INDEX IF NOT EXISTS formats_item ON formats(item_id);
     """)
-    if "pinned" not in [row[1] for row in db.execute("PRAGMA table_info(items)")]:  # database of 0.7.0 or older
+    columns = [row[1] for row in db.execute("PRAGMA table_info(items)")]
+    if "pinned" not in columns:  # database of 0.7.0 or older
         db.execute("ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+    if "name" not in columns:  # database of 0.12.0 or older; NULL = no name, the label is shown
+        db.execute("ALTER TABLE items ADD COLUMN name TEXT")
     return db
 
 
@@ -222,6 +230,28 @@ def load(db, item_id):
     return md
 
 
+class NameEditor(QStyledItemDelegate):
+    """Edits only the name of an entry in its row; the row text (time, star, label) is never edited."""
+
+    def __init__(self, win):
+        super().__init__(win.list)
+        self.win = win
+
+    def createEditor(self, parent, option, index):
+        editor = super().createEditor(parent, option, index)
+        editor.setMaxLength(MAX_NAME)
+        return editor
+
+    def setEditorData(self, editor, index):
+        name, label = self.win.db.execute("SELECT name, label FROM items WHERE id=?",
+                                          (index.data(ID),)).fetchone() or ("", "")
+        editor.setText(name or label[:MAX_NAME])  # without a name start from the preview, typing replaces it
+        editor.selectAll()
+
+    def setModelData(self, editor, model, index):
+        self.win.rename(index.data(ID), editor.text())  # stored in the database, not in the row text
+
+
 class Window(QWidget):
     hotkey = pyqtSignal()  # Linux: emitted from the pynput thread, Qt queues it into the GUI thread
 
@@ -243,6 +273,10 @@ class Window(QWidget):
         self.list = QListWidget(uniformItemSizes=True)  # O6: 500 rows of mixed fonts took ~0.3 s to measure
         self.list.setIconSize(QSize(48, 48))
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)  # rename only via F2 / menu
+        self.list.setItemDelegate(NameEditor(self))
+        # after renaming (saved or cancelled) typing goes to the search again
+        self.list.itemDelegate().closeEditor.connect(lambda *_: QTimer.singleShot(0, self.end_rename))  # after Qt left EditingState
         self.preview_text = QPlainTextEdit(readOnly=True)
         self.preview_image = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         self.preview = QStackedWidget()
@@ -268,6 +302,7 @@ class Window(QWidget):
         self.list.customContextMenuRequested.connect(self.context_menu)
         QShortcut(QKeySequence("Esc"), self).activated.connect(self.hide)
         QShortcut(QKeySequence("Ctrl+P"), self).activated.connect(lambda: self.toggle_pin(self.list.currentItem()))
+        QShortcut(QKeySequence("F2"), self).activated.connect(lambda: self.start_rename(self.list.currentItem()))
         for n in range(1, 10):  # P5; Qt maps Ctrl to Cmd on macOS, Alt is Option there
             QShortcut(QKeySequence(f"Alt+{n}"), self).activated.connect(lambda n=n: self.paste(self.list.item(n - 1)))
         self.hotkey.connect(self.popup)
@@ -299,8 +334,8 @@ class Window(QWidget):
 
     def eventFilter(self, obj, event):
         """P2: keyboard picker. The search field keeps the focus, list keys are forwarded to the list."""
-        if event.type() != QEvent.Type.KeyPress:
-            return False
+        if event.type() != QEvent.Type.KeyPress or self.renaming():
+            return False  # while renaming, Enter and Delete belong to the name editor
         key = event.key()
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.paste(self.list.currentItem(), plain=bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
@@ -337,16 +372,18 @@ class Window(QWidget):
 
     def refresh(self, *_, select=None, row=0):
         """Rebuild the list: pinned block first, then the history, newest first. Selects id `select` or `row`."""
+        if self.renaming():  # clear() would store the half-typed name; end_rename() catches up
+            return
         self.list.clear()
         self.info.clear()
         pattern = self.search.text().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         rows = self.db.execute(
-            "SELECT id, label, thumb, ts, pinned, text IS NOT NULL, "
-            "(SELECT data FROM formats WHERE item_id=items.id AND mime='text/uri-list') "
-            "FROM items WHERE coalesce(text, label) LIKE ? ESCAPE '\\' ORDER BY pinned DESC, ts DESC, id DESC",
-            (f"%{pattern}%",))
+            "SELECT id, coalesce(name, label), thumb, ts, pinned, text IS NOT NULL, "
+            "(SELECT data FROM formats WHERE item_id=items.id AND mime='text/uri-list'), name IS NOT NULL "
+            "FROM items WHERE coalesce(text, label) LIKE ?1 ESCAPE '\\' OR name LIKE ?1 ESCAPE '\\' "
+            "ORDER BY pinned DESC, ts DESC, id DESC", (f"%{pattern}%",))
         style, today = self.style(), time.strftime("%Y-%m-%d")
-        for item_id, label, thumb, ts, pinned, has_text, uris in rows:
+        for item_id, label, thumb, ts, pinned, has_text, uris, named in rows:
             missing = uris is not None and not all(map(self.file_exists, local_paths(uris)))
             day = time.strftime("%Y-%m-%d", time.localtime(ts))
             stamp = time.strftime("%H:%M", time.localtime(ts)) if day == today else day
@@ -363,7 +400,7 @@ class Window(QWidget):
                         else QStyle.StandardPixmap.SP_DriveHDIcon)
                 item.setIcon(style.standardIcon(kind))
             font = item.font()
-            font.setBold(bool(pinned))
+            font.setBold(bool(pinned or named))  # pinned ones also have the star
             font.setStrikeOut(missing)  # H4
             item.setFont(font)
             if missing:
@@ -418,6 +455,7 @@ class Window(QWidget):
         actions = {menu.addAction("Paste"): self.paste,
                    menu.addAction("Paste as plain text"): lambda it: self.paste(it, plain=True),
                    menu.addAction("Unpin" if self.info[item_id][0] else "Pin"): self.toggle_pin,
+                   menu.addAction("Rename...\tF2"): self.start_rename,
                    menu.addAction("Delete"): self.delete}
         chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
         item = self.find(item_id)  # the old row object may be gone: the list is rebuilt on clipboard changes
@@ -430,6 +468,37 @@ class Window(QWidget):
         with self.db:
             self.db.execute("UPDATE items SET pinned=1-pinned WHERE id=?", (item.data(ID),))
         self.refresh(select=item.data(ID))
+
+    def start_rename(self, item):
+        """Opens the name editor in the row (Enter saves, Esc cancels). See NameEditor and rename()."""
+        if item is None:
+            return
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+        self.list.editItem(item)
+
+    def end_rename(self):
+        """After the editor closed: show the new name and what was copied meanwhile, typing goes to the search."""
+        current = self.list.currentItem()
+        self.refresh(select=current.data(ID) if current else None)
+        self.search.setFocus()
+
+    def renaming(self):
+        """True while the name editor is open (its Enter reaches the list before the editor closes)."""
+        return self.list.state() == QAbstractItemView.State.EditingState
+
+    def rename(self, item_id, text):
+        """Stores a name (one line, trimmed, at most MAX_NAME characters); an empty name shows the preview again."""
+        row = self.db.execute("SELECT name, label FROM items WHERE id=?", (item_id,)).fetchone()
+        if row is None:  # deleted meanwhile
+            return
+        name = " ".join(text.split())[:MAX_NAME] or None
+        if name == row[0] or (row[0] is None and name == " ".join(row[1][:MAX_NAME].split())):
+            return  # unchanged, or the untouched preview the editor started with
+        with self.db:
+            self.db.execute("UPDATE items SET name=? WHERE id=?", (name, item_id))
+        log.info("Entry %d %s", item_id, "renamed" if name else "name removed")  # O4: never the name itself
+        if not self.renaming():  # called directly, not from the editor (which refreshes in end_rename)
+            self.refresh(select=item_id)
 
     def delete(self, item):
         if item is None:
@@ -910,14 +979,63 @@ def selftest(app):
     assert not win.hint.isHidden()
     win.hide()
 
-    # A database of 0.7.0 or older gets the pinned column and keeps its entries
+    # Rename: F2 edits only the name in the row, Enter saves it, content and focus stay as they were
+    win.send_paste = lambda: pasted.append(cb.text())
+    copy(text_md("named content"))
+    win.popup()
+    win.search.setText("named content")
+    named_id = win.list.item(0).data(ID)
+    name_of = lambda: db.execute("SELECT name FROM items WHERE id=?", (named_id,)).fetchone()[0]
+
+    def edit_name(text, finish=Qt.Key.Key_Return, meanwhile=None):
+        # shortcut: opens the editor directly, the offscreen window does not reliably become active for F2
+        win.start_rename(win.list.currentItem())
+        editor = win.list.viewport().findChild(QLineEdit)
+        assert editor is not None and win.renaming(), "rename must open the name editor in the row"
+        if text is not None:
+            editor.setText(text)
+        if meanwhile:
+            meanwhile()
+            assert win.renaming() and name_of() != text, "a refresh must not store the half-typed name"
+        QTest.keyClick(editor, finish)
+        QTest.qWait(50)
+
+    before = list(pasted)
+    edit_name(None)
+    assert name_of() is None, "Enter on the untouched preview must not store a name"
+    edit_name("  My \t name  ")
+    assert name_of() == "My name" and pasted == before and win.isVisible(), "Enter must save, not paste"
+    assert win.list.item(0).text().endswith("My name") and win.list.item(0).font().bold()
+    assert not win.renaming() and win.list.viewport().findChild(QLineEdit) is None, "Enter must close the editor"
+    edit_name("other", Qt.Key.Key_Escape, meanwhile=lambda: copy(text_md("copied while renaming")))
+    assert name_of() == "My name" and win.isVisible(), "Esc must cancel the edit, not close the window"
+    win.search.setText("copied while")
+    assert win.list.count() == 1, "the copy made while renaming must be stored"
+    win.search.setText("my nam")
+    assert win.list.count() == 1, "the search must find the name"
+    win.search.setText("named content")
+    assert win.list.count() == 1, "the search must still find the content"
+    copy(text_md("named content"))  # not the last copy (see above), so the dedupe path runs
+    assert name_of() == "My name", "copying the same content again must keep the name"
+    win.rename(named_id, "x" * 150)
+    app.processEvents()
+    assert name_of() == "x" * MAX_NAME
+    edit_name("")
+    assert name_of() is None and win.list.item(0).text().endswith("named content"), "empty name shows the preview"
+    assert not win.list.item(0).font().bold()
+    win.restore(win.find(named_id))
+    app.processEvents()
+    assert cb.text() == "named content", "a name must never change what is pasted"
+    win.hide()
+
+    # A database of 0.7.0 or older gets the pinned and name columns and keeps its entries
     old_path = os.path.join(tmp.name, "old.db")
     with sqlite3.connect(old_path) as old:
         old.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, hash TEXT UNIQUE, "
                           "text TEXT, thumb BLOB, label TEXT); INSERT INTO items(ts, hash, text, label) "
                           "VALUES(1, 'h', 'old', 'old');")
     old.close()
-    assert open_db(old_path).execute("SELECT label, pinned FROM items").fetchall() == [("old", 0)]
+    assert open_db(old_path).execute("SELECT label, pinned, name FROM items").fetchall() == [("old", 0, None)]
 
     # O1: settings are clamped to their range and the size limit applies at once
     for name, value in (("history_size", 9999), ("max_entry_mb", 0), ("hotkey", "<ctrl>+<alt>+v")):

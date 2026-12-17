@@ -1,6 +1,6 @@
 # Clipboard
 
-Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.12.0
+Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.13.0
 (milestone 3, operation, plus packages; see `REQUIREMENTS.md`).
 
 ## Purpose
@@ -18,7 +18,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_0.12.0_all.deb
+sudo apt install ./clipboard_0.13.0_all.deb
 ```
 
 Then start **Clipboard** from the menu or run `clipboard`. Updates: install the
@@ -77,26 +77,33 @@ Python itself may need the Accessibility permission (not tested yet).
 
 The left side lists the entries: pinned entries (bold, ★) first, then the
 history, newest first. Each line shows the time (or date) of capture, a type
-icon or thumbnail, and the start of the text. The right side previews the
+icon or thumbnail, and the start of the text, or the entry's name in bold if it
+was renamed. The right side previews the
 selected entry: full text, the image, the file paths, and the stored formats.
 
 | Key / action                          | Effect                                                     |
 |---------------------------------------|------------------------------------------------------------|
 | Super+V (Linux), Cmd+Shift+V (macOS)  | Opens the picker at the mouse pointer with an empty search. |
-| Typing                                | Filters the list by text.                                  |
+| Typing                                | Filters the list by text and by name.                      |
 | Up / Down / Page Up / Page Down       | Selects an entry (also while typing in the search).       |
 | Enter, double-click                   | Pastes the entry into the previously active app.           |
 | Shift+Enter                           | Pastes the entry as plain text (without formatting).       |
 | Alt+1 ... Alt+9 (Option on macOS)     | Pastes the entry at that position.                         |
 | Ctrl+P (Cmd+P on macOS)               | Pins or unpins the entry.                                  |
+| F2                                    | Renames the entry in its line: Enter saves, Esc cancels. Up to 100 characters, one line. An empty name shows the start of the content again. |
 | Delete                                | Deletes the entry. In the search field only when the cursor is at the end of the text. |
-| Right click                           | Menu: Paste, Paste as plain text, Pin/Unpin, Delete.       |
+| Right click                           | Menu: Paste, Paste as plain text, Pin/Unpin, Rename, Delete. |
 | Esc, click outside                    | Hides the picker.                                          |
 
 Pasting sends Ctrl+V (Linux) or Cmd+V (macOS). Linux terminals need
 Ctrl+Shift+V: there the entry is on the clipboard and you press that yourself.
 A file entry whose files no longer exist is shown struck through and cannot be
 pasted.
+
+A name only changes how the entry is shown; pasting always uses the copied
+content. Leaving the name field (arrow keys, Tab, a click elsewhere) also saves
+the name; only Esc discards it. Copying the same content again keeps the name. A name does not protect
+the entry from being removed when the history is full; pin it for that.
 
 ### Settings dialog
 
@@ -206,8 +213,8 @@ attaches both to a new GitHub release. The tag must match `VERSION` in
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v0.12.0
-git push origin v0.12.0
+git tag v0.13.0
+git push origin v0.13.0
 ```
 
 Watch the run under **Actions** on GitHub. Both scripts also work locally and
