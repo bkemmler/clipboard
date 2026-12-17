@@ -31,7 +31,11 @@ jobs:
   macos:
     runs-on: macos-latest  # Apple Silicon; follows GitHub's supported image (macos-14 was retired)
     steps:
-      - uses: actions/checkout@v4
+      # The repository uses SHA-256 object ids; actions/checkout creates a SHA-1 repo when git is installed
+      # and cannot fetch the commit. A plain clone detects the format. (The Debian container has no git,
+      # so checkout downloads an archive there, which works.)
+      - name: Clone the tag
+        run: git clone --depth 1 --branch "$GITHUB_REF_NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" .
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
