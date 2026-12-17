@@ -165,3 +165,32 @@ automatically. The database of the predecessor ClipHistory 0.1.0
 - macOS: the clipboard is polled twice a second, because macOS has no change
   notification for background apps.
 - Wayland sessions are not supported.
+
+## Repository maintenance
+
+`github-lockdown.sh` restricts the GitHub repository to its owner and protects
+the default branch. Run it once; running it again only updates the rule.
+
+```bash
+./github-lockdown.sh --private
+```
+
+| Parameter    | Meaning                                                              |
+|--------------|----------------------------------------------------------------------|
+| `--private`  | Also switch the repository to private. Without it the visibility is left as it is. |
+| `OWNER/REPO` | Repository, default `bkemmler/clipboard`.                            |
+
+What it does:
+
+1. Checks that you are logged in with `gh` and have admin rights.
+2. Makes the repository private if `--private` is given.
+3. Lists everyone else with access and any open invitations (it never removes anyone).
+4. Creates or updates the ruleset `protect-default-branch`: the default branch
+   cannot be deleted or force-pushed, and anyone except repository admins can
+   change it only through a pull request that an admin merges.
+
+Requires `gh` logged in with a token that has **Administration: read and
+write** for the repository (fine-grained token), or `gh auth login --web`.
+Rulesets on private repositories need GitHub Pro; on the free plan the script
+stops at step 4 with a message. Output goes to the console and to
+`github-lockdown.log` next to the script.

@@ -4,3 +4,4 @@ sessions/
 __pycache__/
 *.bak
 *.zip
+*.log
