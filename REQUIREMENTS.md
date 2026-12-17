@@ -1,0 +1,169 @@
+# Clipboard - Requirements Specification
+
+Version 1.1, 2026-12-17. Status: agreed. Implementation status as of
+Clipboard 0.11.0.
+
+## 1. Purpose
+
+Clipboard is a clipboard history manager. It records everything the user
+copies, keeps the most recent entries across restarts, and lets the user paste
+any earlier entry with a few keystrokes.
+
+## 2. Scope
+
+| Topic       | Decision |
+|-------------|----------|
+| Users       | The author, on his own machines. Distribution to others is not a goal of version 1. |
+| Language    | Application UI and all documents in English. |
+| Must        | Debian 13 with X11 (Cinnamon); macOS 13 or newer on Apple Silicon. |
+| Wish        | Windows 11 as a portable application. |
+| Out of scope | Linux on Wayland; synchronisation between machines; database encryption. |
+| Technology  | Python 3, PyQt6, SQLite, plus one helper library for the global hotkey and simulated paste (chosen in milestone 1). |
+| Later option | Rewrite in Rust if Windows portable or distribution becomes mandatory. The SQLite database stays readable. |
+| Predecessor | Prototype `cliphistory.py` 0.1.0. Its database is not migrated. |
+
+## 3. Terms
+
+- **Entry**: one captured clipboard content with all its formats.
+- **History**: the ordered list of unpinned entries, newest first.
+- **Pinned entry**: an entry the user marked to keep permanently.
+- **Picker**: the popup window opened by the global hotkey.
+- **Direct paste**: putting an entry on the clipboard and sending the paste
+  keystroke to the previously active application.
+
+## 4. Mandatory requirements
+
+Each requirement has an acceptance check. "Both platforms" means Debian 13/X11
+and macOS.
+
+The column **Status** shows Debian first, then macOS:
+
+| Mark | Meaning |
+|------|---------|
+| ✅   | Implemented, self-test passes, accepted by the author's milestone test. |
+| 🟡   | Implemented, but the acceptance check has not been run completely (see note). |
+| ⬜   | Not accepted yet. On macOS the code exists, but the Accessibility permission is unsolved and no milestone was tested there. |
+
+### 4.1 Capture
+
+| ID  | Requirement | Acceptance check | Status |
+|-----|-------------|------------------|--------|
+| C1  | Capture plain text. | Copy text in an editor; it appears as the top entry within 1 second. | ✅ ⬜ |
+| C2  | Capture formatted text with its formatting. | Copy bold text from a browser or word processor, paste the entry later into a word processor; formatting is kept. | ✅ ⬜ |
+| C3  | Capture images. | Copy an image from a browser and take a screenshot to the clipboard; both appear with a thumbnail and paste correctly into an image-capable application. | ✅ ⬜ |
+| C4  | Capture copied files as references (paths), not file contents. | Copy two files in the file manager, select the entry later, paste in the file manager; both files are pasted. | ✅ ⬜ |
+| C5  | Capture application-specific formats as raw data, without a guarantee that pasting works. | Copy cells from a spreadsheet, select the entry later, paste into the same spreadsheet application; all formats offered by the source are stored (visible in the preview). | ✅ ⬜ |
+| C6  | Copying the same content again moves the existing entry to the top instead of creating a duplicate. | Copy A, B, A; the history shows A, B. | ✅ ⬜ |
+| C7  | Ignore empty and whitespace-only content. | Copy a single space; no entry is created. | ✅ ⬜ |
+| C8  | On Linux, record only the clipboard, not the primary selection (mouse selection). | Select text with the mouse without copying; no entry is created. | ✅ – |
+| C9  | Skip content larger than the size limit per entry (default 20 MB). | Copy an image above the limit; no entry is created and the log has one line about it. | ✅ ⬜ |
+
+### 4.2 History
+
+| ID  | Requirement | Acceptance check | Status |
+|-----|-------------|------------------|--------|
+| H1  | The history size is configurable from 100 to 500 entries, default 500. The oldest unpinned entries are removed first. There is no age limit. | Set the size to 100, copy 105 distinct texts; exactly 100 unpinned entries remain, the 5 oldest are gone. | ✅ ⬜ |
+| H2  | History and pinned entries survive application restarts and reboots. | Quit and start the application; all entries are still present. | ✅ ⬜ |
+| H3  | Entries can be pinned and unpinned (Ctrl+P / Cmd+P and context menu). Pinned entries are shown in a separate block above the history, do not count towards the history size, and are never removed automatically. | Pin an entry, then copy more items than the history size; the pinned entry is still present. | ✅ ⬜ |
+| H4  | A file entry whose file no longer exists is marked as invalid and cannot be pasted. | Copy a file, delete it, open the picker; the entry is visibly marked. | ✅ ⬜ |
+
+Note H3: the pinned block is marked by ★ and bold text, without a separator
+line; accepted by the author.
+
+### 4.3 Picker and pasting
+
+| ID  | Requirement | Acceptance check | Status |
+|-----|-------------|------------------|--------|
+| P1  | A global hotkey opens the picker at the mouse position. Default: Super+V on Linux and Windows, Cmd+Shift+V on macOS. Configurable. | Press the hotkey while another application is active; the picker appears at the mouse pointer. | ✅ ⬜ |
+| P2  | The picker is fully usable by keyboard: typing filters immediately, arrow keys select, Esc or a click outside closes. | Operate the picker without touching the mouse. | ✅ ⬜ |
+| P3  | Enter performs a direct paste of the selected entry into the previously active application. | With a text editor active: hotkey, select, Enter; the text appears in the editor. | ✅ ⬜ |
+| P4  | Shift+Enter pastes the entry as plain text without formatting. | Paste a formatted entry into a word processor with Shift+Enter; no formatting arrives. | ✅ ⬜ |
+| P5  | Alt+1 to Alt+9 directly paste the entry at that position. | Alt+2 pastes the second visible entry. | ✅ ⬜ |
+| P6  | Delete removes the selected entry. | Press Delete; the entry disappears and stays gone after a restart. | ✅ ⬜ |
+| P7  | If direct paste is not possible, the entry is only placed on the clipboard and the user pastes manually. This applies on macOS without the Accessibility permission (the application shows a hint how to grant it) and in Linux terminals (the user presses Ctrl+Shift+V). | Revoke the permission on macOS, select an entry; a hint is shown and Cmd+V pastes the entry. | ✅ ⬜ |
+| P8  | The list shows one line per entry: start of the text or thumbnail with dimensions, a type icon, and the time of capture. | Visual check with text, image, file and raw entries. | ✅ ⬜ |
+| P9  | A preview pane next to the list shows the selected entry completely: text scrollable, image fitted, file paths for files, the list of formats for application-specific data. | Select one entry of each kind. | ✅ ⬜ |
+| P10 | The history window remains reachable from the tray icon (menu bar icon on macOS). On macOS the application runs without a Dock icon where possible; a Dock icon is acceptable in version 1. | Open the window from the tray on both platforms. | ✅ ⬜ |
+
+Note P1: the hotkey is configurable on Linux; on macOS it is fixed to
+Cmd+Shift+V in version 0.11.0.
+
+### 4.4 Protection of sensitive content
+
+| ID  | Requirement | Acceptance check | Status |
+|-----|-------------|------------------|--------|
+| S1  | Content marked as secret by a password manager is not stored. | Copy a password from KeePassXC (Linux) and from a macOS password manager; no entry is created. | ✅ ⬜ |
+| S2  | A pause switch in the tray menu stops recording. The tray icon shows the paused state. The pause lasts until resumed manually, including across restarts. | Pause, copy text, restart; nothing was recorded and the application is still paused. | ✅ ⬜ |
+| S3  | "Clear history" in the tray menu asks for confirmation once and removes all unpinned entries. | Clear; only pinned entries remain. | ✅ ⬜ |
+| S4  | Deleted data is physically removed from the database file, not only hidden. | Copy a unique marker string, delete the entry, search the database file for the string; it is not found. | ✅ ⬜ |
+| S5  | The data folder is readable by the owning user only. The database is not encrypted. | Folder permissions are `700` on Linux and macOS. | ✅ ⬜ |
+
+### 4.5 Operation
+
+| ID  | Requirement | Acceptance check | Status |
+|-----|-------------|------------------|--------|
+| O1  | A settings dialog, opened from the tray menu, sets history size, size limit per entry, hotkey and autostart. Settings are stored in a configuration file in the user's folder. | Change each setting, restart; the values are kept and effective. | ✅ ⬜ |
+| O2  | Autostart at login can be switched on and off; the application creates and removes the autostart entry itself. | Enable, log out and in; the application is running. Disable; it is not. | 🟡 ⬜ |
+| O3  | Only one instance runs. Starting a second one opens the window of the running instance. | Start twice; one tray icon, the window comes to the front. | ✅ ⬜ |
+| O4  | The log file records start, stop, errors and skipped content, never copied content. Its size is limited by rotation. | Inspect the log after a test session; no copied text is present. | ✅ ⬜ |
+| O5  | Installation from source: system packages via `apt` on Debian, a Python environment via `pip` on macOS. The README describes both. | Fresh install on both platforms following the README only. | 🟡 ⬜ |
+| O6  | The picker opens without noticeable delay; guide value below 0.3 seconds with a full history. | Measure with 500 entries. | 🟡 ⬜ |
+| O7  | When idle the application uses no noticeable CPU; guide value below 1 %. | Observe in the system monitor for one minute on both platforms. | 🟡 ⬜ |
+
+Notes on 🟡 (Debian):
+
+- O2: creating and removing the autostart file is tested; logging out and in
+  has not been tried.
+- O5: the README describes both installs; a fresh install following only the
+  README has not been done.
+- O6: measured without a display (review of milestone 3): 0.05 to 0.10 s with
+  500 entries. Not measured on the X11 desktop.
+- O7: measured without a display: 0.004 % CPU over 30 s idle. Not observed in
+  the system monitor.
+- macOS O7 is at risk: polling may re-encode an image on every poll
+  (fix planned with `changeCount`).
+
+## 5. Wishes for later versions
+
+None of the wishes is started yet.
+
+| ID  | Wish |
+|-----|------|
+| W1  | Windows 11 portable build: one folder, data stored next to the executable. |
+| W2  | Packaged macOS application (`.app`), so that the Accessibility permission belongs to the application itself. |
+| W3  | Exclude selected applications from recording. |
+| W4  | Encrypt the database. |
+| W5  | Fixed text snippets. |
+| W6  | Edit an entry before pasting. |
+| W7  | Detect terminals on Linux and send Ctrl+Shift+V automatically. |
+
+## 6. Known limits accepted for version 1
+
+- Application-specific formats (C5) depend on the source application; pasting
+  into a different application may not work.
+- On macOS the clipboard is polled, because the system offers no change
+  notification to background applications.
+- On macOS the Accessibility permission is attached to the Python interpreter
+  while the application runs from source.
+- PyQt6 is licensed under the GPL. This is uncritical for private use and must
+  be reviewed before any distribution.
+
+## 7. Milestones
+
+| No. | Content | Exit criterion | Status |
+|-----|---------|----------------|--------|
+| 1   | Technical spike: global hotkey and simulated paste on both platforms. | P1 and P3 work in a minimal test program on Debian and macOS. If macOS fails, the approach is decided anew before further work. | ✅ Debian (0.2.0), reviewed (0.7.0). ⬜ macOS: deferred, permission unsolved. |
+| 2   | Core functions: picker with keyboard operation, preview, pinning, plain-text paste, delete, pause. | Sections 4.1 to 4.4 pass. | ✅ Debian (0.8.0), reviewed (0.9.0). ⬜ macOS. |
+| 3   | Operation: settings dialog, autostart, single instance, log rotation, README. | Section 4.5 passes. | ✅ Debian (0.10.0), reviewed (0.11.0), open points under 4.5. ⬜ macOS. |
+
+After each milestone an independent code review is carried out.
+
+## 8. Acceptance
+
+- Every mandatory requirement is checked manually by the author on Debian 13
+  and on macOS using its acceptance check.
+- The logic (storing, duplicates, trimming, pinning, deleting) is covered by
+  the automated self-test (`--selftest`), which must pass on both platforms.
+  Status: passes on Debian; not yet run on macOS.
+- Version 1 is accepted when all checks in section 4 pass. Status: not yet
+  accepted (macOS open, 🟡 items under 4.5).

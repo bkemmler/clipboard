@@ -1,0 +1,6 @@
+# Session logs, local tool settings, backups and release zips stay local
+sessions/
+.claude/
+__pycache__/
+*.bak
+*.zip

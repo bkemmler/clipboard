@@ -1,0 +1,1039 @@
+#!/usr/bin/env python3
+"""Clipboard - clipboard history with global hotkey (Linux/X11, macOS).
+
+Version: 0.11.0
+Changelog:
+  0.11.0 2026-12-17  Review fixes M3: a non-numeric value in settings.ini falls back to the default
+                     instead of stopping the app, picker opens faster (uniform row sizes, O6),
+                     autostart Exec line escaped and keeps --db, instance socket in the private
+                     runtime folder instead of /tmp, hotkey without modifier rejected, hotkey
+                     fallback message tells when no hotkey is active.
+  0.10.0 2026-12-17  Milestone 3: settings dialog in the tray (history size, size limit per entry,
+                     hotkey, start at login), autostart entry created/removed by the app, single
+                     instance (a second start opens the running window), log rotation (1 MB x 4).
+  0.9.0  2026-12-17  Review fixes M2: unhandled errors are logged instead of aborting, context
+                     menu survives a list rebuild, picker re-checks missing files on every open,
+                     Delete after select-all edits the search, re-copy adds new formats (HTML),
+                     selection kept on clipboard changes, text+image entries preview the text,
+                     file existence checked once per popup.
+  0.8.0  2026-12-17  Milestone 2: keyboard picker (arrows, Enter, Shift+Enter plain text, Alt+1..9,
+                     Delete, Ctrl/Cmd+P pin), preview pane, pinned block, type icon and time per
+                     line, missing files marked and not pasted, pause (persistent, tray icon),
+                     clear history, history size setting (100-500), hint when direct paste is off,
+                     click outside closes. Re-copy keeps the stored formats (order by time).
+  0.7.0  2026-12-17  Review fixes: 20 MB limit per entry incl. generated PNG (skip + log line),
+                     whitespace-only text ignored, single click no longer restores (broke
+                     double-click), secure_delete, folder 700 / database 600 enforced, LIKE
+                     wildcards escaped, formats index; macOS tap: no autorepeat, errors caught.
+  0.6.0  2026-12-17  macOS: without permission, ask the system for Input Monitoring and
+                     Accessibility so the right program appears in System Settings.
+  0.5.0  2026-12-17  macOS: hotkey via CGEventTap that swallows Cmd+Shift+V (apps used it too);
+                     missing Accessibility permission now means "hotkey unavailable".
+  0.4.0  2026-12-17  macOS: hotkey via NSEvent monitor and paste via CGEvent on the main
+                     thread instead of pynput (pynput segfaulted). Linux keeps pynput.
+  0.3.0  2026-12-17  Ignore QT_PLUGIN_PATH / QT_QPA_PLATFORM_PLUGIN_PATH: plugins of another
+                     Qt (e.g. a PySide6 app) crashed PyQt6 on macOS.
+  0.2.0  2026-12-17  Milestone 1 spike: renamed from ClipHistory, global hotkey opens the
+                     window at the mouse pointer, Enter pastes into the previous app (pynput).
+  0.1.0  2026-12-17  First prototype: capture all clipboard formats, keep the
+                     last 500 entries, list with search, click to restore.
+
+Usage:
+  python3 clipboard.py [--db PATH] [--selftest]
+
+Requires: Python 3.9+, PyQt6, pynput (Linux) or pyobjc (macOS). See README.md.
+"""
+import argparse
+import hashlib
+import logging
+import logging.handlers
+import os
+import plistlib
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+
+from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QSettings, QSize, QStandardPaths, Qt,
+                          QTimer, QUrl, pyqtSignal)
+from PyQt6.QtGui import QColor, QCursor, QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit,
+                             QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QSpinBox, QSplitter,
+                             QStackedWidget, QStyle, QSystemTrayIcon, QVBoxLayout, QWidget)
+
+VERSION = "0.11.0"
+MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
+# C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
+MAX_ENTRY_MB = 20
+MAX_ENTRY_BYTES = MAX_ENTRY_MB * 1024 * 1024
+# Password managers set these formats so that histories do not record the copy.
+SECRET_MARKERS = ("x-kde-passwordManagerHint", "ConcealedType",
+                  "ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore")
+MAC = sys.platform == "darwin"
+# Display text; on Linux also the pynput syntax (<cmd> = Super key). macOS checks it in hotkey_mac().
+HOTKEY = "<cmd>+<shift>+v" if MAC else "<cmd>+v"
+# shortcut: fixed wait for the previous app to regain focus, make it a setting if slow machines miss pastes
+PASTE_DELAY_MS = 150
+PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V. To turn it on, allow "
+              "Accessibility and Input Monitoring for the program that runs Clipboard in System Settings > "
+              "Privacy & Security, then restart Clipboard." if MAC else
+              "Direct paste is off (see clipboard.log): the entry goes to the clipboard, press Ctrl+V.")
+ID = Qt.ItemDataRole.UserRole
+
+log = logging.getLogger("clipboard")
+
+
+def ns_app():
+    """The macOS NSApplication (pyobjc), or None elsewhere."""
+    if not MAC:
+        return None
+    try:
+        from AppKit import NSApplication
+        return NSApplication.sharedApplication()
+    except ImportError:
+        return None
+
+
+def open_db(path):
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA secure_delete=ON")  # S4: deleted entries are overwritten in the file, not just unlinked
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS items(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, hash TEXT UNIQUE,
+            text TEXT, thumb BLOB, label TEXT, pinned INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS formats(
+            item_id INTEGER REFERENCES items(id) ON DELETE CASCADE, mime TEXT, data BLOB);
+        CREATE INDEX IF NOT EXISTS formats_item ON formats(item_id);
+    """)
+    if "pinned" not in [row[1] for row in db.execute("PRAGMA table_info(items)")]:  # database of 0.7.0 or older
+        db.execute("ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+    return db
+
+
+def png_bytes(img):
+    ba = QByteArray()
+    buf = QBuffer(ba)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    img.save(buf, "PNG")
+    return bytes(ba)
+
+
+def local_paths(uri_list):
+    """Local file paths of a text/uri-list; other URLs (http, smb) are left out."""
+    uris = bytes(uri_list).decode("utf-8", "replace").split()
+    return [path for path in (QUrl(u).toLocalFile() for u in uris if not u.startswith("#")) if path]
+
+
+def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY_BYTES):
+    """Store one clipboard content. Returns a "seen" token (hash + format names) for `last`, or None.
+
+    store=False only computes the token (pause: the content counts as seen, nothing is written)."""
+    if md is None:  # empty clipboard
+        return None
+    names = md.formats()
+    if any(marker in name for name in names for marker in SECRET_MARKERS):
+        return None
+    has_text = md.hasText()
+    text = md.text() if has_text else None
+    if text is not None and not text.strip():
+        text = None  # C7: whitespace only counts as empty
+    formats = {}
+    for name in names:
+        # No "/" = X11 housekeeping target. x-qt-image is Qt-internal, text is kept in its own column.
+        if "/" not in name or name == "application/x-qt-image" or (has_text and name.startswith("text/plain")):
+            continue
+        data = bytes(md.data(name))
+        if data:
+            formats[name] = data
+    img = md.imageData() if md.hasImage() else None
+    if not isinstance(img, QImage) or img.isNull():
+        img = None
+    elif "image/png" not in formats:
+        formats["image/png"] = png_bytes(img)
+    if not text and not formats:
+        return None
+
+    # Same text or same picture counts as the same entry, whatever extra formats the source app adds.
+    h = hashlib.sha256()
+    if text:
+        h.update(text.encode("utf-8", "surrogatepass"))
+    elif "image/png" in formats:
+        h.update(formats["image/png"])
+    else:
+        for name in sorted(formats):
+            h.update(name.encode())
+            h.update(formats[name])
+    digest = h.hexdigest()
+    # "Already seen" also depends on the format names: the same text copied again with HTML is news.
+    seen = digest + "|" + ",".join(sorted(formats))
+    if seen == last or not store:
+        return seen
+
+    newest = "max(?, coalesce((SELECT max(ts) FROM items), 0) + 1e-6)"  # strictly newest, even on clock ties
+    row = db.execute("SELECT id FROM items WHERE hash=?", (digest,)).fetchone()
+    if row:
+        # Re-copy moves the entry up and keeps its stored formats (a plain-text paste must not strip them);
+        # formats it did not have yet, e.g. HTML when the same text comes from a browser, are added.
+        stored = dict(db.execute("SELECT mime, length(data) FROM formats WHERE item_id=?", row))
+        extra = [(row[0], n, d) for n, d in formats.items() if n not in stored]
+        with db:
+            db.execute(f"UPDATE items SET ts={newest} WHERE id=?", (time.time(), row[0]))
+            if sum(stored.values()) + sum(len(d) for _, _, d in extra) <= max_bytes:
+                db.executemany("INSERT INTO formats VALUES(?,?,?)", extra)
+        return seen
+
+    size = sum(map(len, formats.values())) + (len(text.encode("utf-8", "surrogatepass")) if text else 0)
+    if size > max_bytes:
+        log.info("Skipped clipboard content of %d bytes (limit %d)", size, max_bytes)
+        return seen  # remembered as last, so polling does not log it again
+    label = " ".join(text.split())[:200] if text else ""
+    thumb = None
+    if img is not None:
+        thumb = png_bytes(img.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio))
+        label = label or f"Image {img.width()}x{img.height()}"
+    label = label or ", ".join(sorted(formats))
+
+    with db:
+        cur = db.execute(f"INSERT INTO items(ts, hash, text, thumb, label) VALUES({newest},?,?,?,?)",
+                         (time.time(), digest, text, thumb, label))
+        db.executemany("INSERT INTO formats VALUES(?,?,?)", [(cur.lastrowid, n, d) for n, d in formats.items()])
+        # H1/H3: only unpinned entries count towards the history size
+        db.execute("DELETE FROM items WHERE pinned=0 AND id NOT IN "
+                   "(SELECT id FROM items WHERE pinned=0 ORDER BY ts DESC, id DESC LIMIT ?)", (max_items,))
+    return seen
+
+
+def load(db, item_id):
+    """Rebuild the clipboard content of one stored entry."""
+    md = QMimeData()
+    for mime, data in db.execute("SELECT mime, data FROM formats WHERE item_id=?", (item_id,)):
+        md.setData(mime, data)
+    png = md.data("image/png")
+    if len(png):
+        md.setImageData(QImage.fromData(png))  # lets Qt offer the native image type (TIFF on macOS)
+    row = db.execute("SELECT text FROM items WHERE id=?", (item_id,)).fetchone()
+    if row and row[0] is not None:
+        md.setText(row[0])
+    return md
+
+
+class Window(QWidget):
+    hotkey = pyqtSignal()  # Linux: emitted from the pynput thread, Qt queues it into the GUI thread
+
+    def __init__(self, db, settings):
+        super().__init__()
+        self.db, self.settings, self.last = db, settings, None
+        self.info = {}  # item id -> (pinned, files missing) of the rows shown
+        # File existence, checked once per popup, not per keystroke.
+        # shortcut: a hanging network mount still stalls the popup once, skip such paths if that happens
+        self.exists = {}
+        self.paused = settings.value("paused", False, type=bool)
+        self.load_settings()
+        self.send_paste = None  # set by start_hotkey(); None = clipboard-only mode
+        self.listener = None  # Linux: the pynput hotkey thread
+        self.db_arg = None  # --db of this start, passed on to the autostart entry
+        self.setWindowTitle(f"Clipboard {VERSION}")
+        self.resize(800, 500)
+        self.search = QLineEdit(placeholderText="Search...")
+        self.list = QListWidget(uniformItemSizes=True)  # O6: 500 rows of mixed fonts took ~0.3 s to measure
+        self.list.setIconSize(QSize(48, 48))
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.preview_text = QPlainTextEdit(readOnly=True)
+        self.preview_image = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
+        self.preview = QStackedWidget()
+        self.preview.addWidget(self.preview_text)
+        self.preview.addWidget(self.preview_image)
+        splitter = QSplitter()
+        splitter.addWidget(self.list)
+        splitter.addWidget(self.preview)
+        splitter.setSizes([450, 350])
+        self.hint = QLabel(wordWrap=True)
+        self.hint.hide()
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.search)
+        layout.addWidget(splitter)
+        layout.addWidget(self.hint)
+
+        self.search.textChanged.connect(self.refresh)
+        self.search.installEventFilter(self)
+        self.list.installEventFilter(self)
+        # No single-click restore: it reorders the list, so the second click of a double-click hit another row.
+        self.list.itemActivated.connect(self.paste)  # double-click (Enter is handled in eventFilter)
+        self.list.currentItemChanged.connect(self.show_preview)
+        self.list.customContextMenuRequested.connect(self.context_menu)
+        QShortcut(QKeySequence("Esc"), self).activated.connect(self.hide)
+        QShortcut(QKeySequence("Ctrl+P"), self).activated.connect(lambda: self.toggle_pin(self.list.currentItem()))
+        for n in range(1, 10):  # P5; Qt maps Ctrl to Cmd on macOS, Alt is Option there
+            QShortcut(QKeySequence(f"Alt+{n}"), self).activated.connect(lambda n=n: self.paste(self.list.item(n - 1)))
+        self.hotkey.connect(self.popup)
+
+        QApplication.clipboard().dataChanged.connect(self.capture)
+        if MAC:
+            # Qt on macOS only notices clipboard changes while this app is active, so poll.
+            # shortcut: reads the whole clipboard twice a second, switch to NSPasteboard.changeCount
+            # (pyobjc) if that costs noticeable CPU with large images.
+            self.timer = QTimer(self, interval=500, timeout=self.capture)
+            self.timer.start()
+        self.capture()
+        self.refresh()
+
+    def load_settings(self):
+        """O1: values from settings.ini, clamped to their allowed range."""
+        s = self.settings
+
+        def number(name, default, low, high):
+            try:
+                return max(low, min(high, s.value(name, default, type=int)))
+            except (TypeError, ValueError):  # hand-edited typo must not stop the app (autostart starts unseen)
+                log.warning("Setting %s is not a whole number, using %d", name, default)
+                return default
+        self.max_items = number("history_size", MAX_ITEMS, 100, MAX_ITEMS)
+        self.max_bytes = number("max_entry_mb", MAX_ENTRY_MB, 1, 200) * 1024 * 1024
+        # shortcut: the macOS hotkey is fixed (key code check in hotkey_mac), parse the setting there if needed
+        self.hotkey_spec = HOTKEY if MAC else s.value("hotkey", HOTKEY, type=str)
+
+    def eventFilter(self, obj, event):
+        """P2: keyboard picker. The search field keeps the focus, list keys are forwarded to the list."""
+        if event.type() != QEvent.Type.KeyPress:
+            return False
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.paste(self.list.currentItem(), plain=bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+            return True
+        if obj is self.search and key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            QApplication.sendEvent(self.list, event)
+            return True
+        # In the search field Delete removes the entry only with the cursor at the end, where it edits nothing.
+        if key == Qt.Key.Key_Delete and (obj is self.list or (self.search.cursorPosition() == len(self.search.text())
+                                                              and not self.search.hasSelectedText())):
+            self.delete(self.list.currentItem())
+            return True
+        return False
+
+    def changeEvent(self, event):
+        # P2: a click outside closes the picker (menus and dialogs of this app do not count)
+        if (event.type() == QEvent.Type.ActivationChange and self.isVisible() and not self.isActiveWindow()
+                and not QApplication.activePopupWidget() and not QApplication.activeModalWidget()):
+            self.hide()
+        super().changeEvent(event)
+
+    def capture(self):
+        try:
+            digest = save(self.db, QApplication.clipboard().mimeData(), self.last, not self.paused, self.max_items,
+                          self.max_bytes)
+        except Exception:
+            log.exception("Capturing the clipboard failed")
+            return
+        if digest and digest != self.last:
+            self.last = digest
+            if not self.paused:
+                current = self.list.currentItem()
+                self.refresh(select=current.data(ID) if current and self.isVisible() else None)  # keep the choice
+
+    def refresh(self, *_, select=None, row=0):
+        """Rebuild the list: pinned block first, then the history, newest first. Selects id `select` or `row`."""
+        self.list.clear()
+        self.info.clear()
+        pattern = self.search.text().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        rows = self.db.execute(
+            "SELECT id, label, thumb, ts, pinned, text IS NOT NULL, "
+            "(SELECT data FROM formats WHERE item_id=items.id AND mime='text/uri-list') "
+            "FROM items WHERE coalesce(text, label) LIKE ? ESCAPE '\\' ORDER BY pinned DESC, ts DESC, id DESC",
+            (f"%{pattern}%",))
+        style, today = self.style(), time.strftime("%Y-%m-%d")
+        for item_id, label, thumb, ts, pinned, has_text, uris in rows:
+            missing = uris is not None and not all(map(self.file_exists, local_paths(uris)))
+            day = time.strftime("%Y-%m-%d", time.localtime(ts))
+            stamp = time.strftime("%H:%M", time.localtime(ts)) if day == today else day
+            item = QListWidgetItem(f"{stamp}   {'★ ' if pinned else ''}{label}")
+            item.setData(ID, item_id)
+            item.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+                            + (" - files no longer exist" if missing else ""))
+            if thumb:
+                pixmap = QPixmap()
+                pixmap.loadFromData(thumb)
+                item.setIcon(QIcon(pixmap))
+            else:  # P8: type icon
+                kind = (QStyle.StandardPixmap.SP_DirIcon if uris else QStyle.StandardPixmap.SP_FileIcon if has_text
+                        else QStyle.StandardPixmap.SP_DriveHDIcon)
+                item.setIcon(style.standardIcon(kind))
+            font = item.font()
+            font.setBold(bool(pinned))
+            font.setStrikeOut(missing)  # H4
+            item.setFont(font)
+            if missing:
+                item.setForeground(QColor("gray"))
+            self.info[item_id] = (bool(pinned), missing)
+            self.list.addItem(item)
+        ids = [self.list.item(i).data(ID) for i in range(self.list.count())]
+        self.list.setCurrentRow(ids.index(select) if select in ids else min(row, self.list.count() - 1))
+
+    def file_exists(self, path):
+        if path not in self.exists:
+            self.exists[path] = os.path.exists(path)
+        return self.exists[path]
+
+    def find(self, item_id):
+        """The list row of an entry, or None (the list is rebuilt whenever the clipboard changes)."""
+        return next((self.list.item(i) for i in range(self.list.count()) if self.list.item(i).data(ID) == item_id),
+                    None)
+
+    def show_preview(self, item):
+        """P9: full text, fitted image, file paths, and the stored formats."""
+        if item is None:
+            self.preview_text.clear()
+            self.preview.setCurrentWidget(self.preview_text)
+            return
+        item_id = item.data(ID)
+        text, thumb = self.db.execute("SELECT text, thumb FROM items WHERE id=?", (item_id,)).fetchone()
+        formats = dict(self.db.execute("SELECT mime, data FROM formats WHERE item_id=?", (item_id,)))
+        if thumb and "image/png" in formats and text is None:  # with text (e.g. spreadsheet cells) show text + formats
+            pixmap = QPixmap()
+            pixmap.loadFromData(formats["image/png"])
+            # shortcut: fitted when selected, not on window resize; add a resizeEvent if that bothers
+            self.preview_image.setPixmap(pixmap.scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                                       Qt.TransformationMode.SmoothTransformation))
+            self.preview.setCurrentWidget(self.preview_image)
+            return
+        if "text/uri-list" in formats:
+            body = "\n".join(p + ("" if self.file_exists(p) else "   (missing)")
+                             for p in local_paths(formats["text/uri-list"])) or (text or "")
+        else:
+            body = text or ""
+        body += "\n\nFormats:\n" + "\n".join(f"  {mime}  ({len(data)} bytes)" for mime, data in sorted(formats.items()))
+        self.preview_text.setPlainText(body.lstrip("\n"))
+        self.preview.setCurrentWidget(self.preview_text)
+
+    def context_menu(self, pos):
+        item = self.list.itemAt(pos)
+        if item is None:
+            return
+        item_id = item.data(ID)
+        menu = QMenu(self)
+        actions = {menu.addAction("Paste"): self.paste,
+                   menu.addAction("Paste as plain text"): lambda it: self.paste(it, plain=True),
+                   menu.addAction("Unpin" if self.info[item_id][0] else "Pin"): self.toggle_pin,
+                   menu.addAction("Delete"): self.delete}
+        chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+        item = self.find(item_id)  # the old row object may be gone: the list is rebuilt on clipboard changes
+        if chosen in actions and item is not None:
+            actions[chosen](item)
+
+    def toggle_pin(self, item):
+        if item is None:
+            return
+        with self.db:
+            self.db.execute("UPDATE items SET pinned=1-pinned WHERE id=?", (item.data(ID),))
+        self.refresh(select=item.data(ID))
+
+    def delete(self, item):
+        if item is None:
+            return
+        row = self.list.row(item)
+        with self.db:
+            self.db.execute("DELETE FROM items WHERE id=?", (item.data(ID),))
+        self.refresh(row=row)
+
+    def clear_history(self):
+        """S3: removes all unpinned entries (the caller asks for confirmation)."""
+        with self.db:
+            count = self.db.execute("DELETE FROM items WHERE pinned=0").rowcount
+        log.info("History cleared, %d entries removed", count)
+        self.refresh()
+
+    def set_paused(self, paused):
+        """S2: stops recording, kept across restarts."""
+        self.paused = paused
+        self.settings.setValue("paused", paused)
+        self.settings.sync()
+        log.info("Recording %s", "paused" if paused else "resumed")
+
+    def restore(self, item, plain=False):
+        try:
+            md = load(self.db, item.data(ID))
+            if plain and md.hasText():  # P4; entries without text are pasted unchanged
+                text = md.text()
+                md = QMimeData()
+                md.setText(text)
+            QApplication.clipboard().setMimeData(md)
+        except Exception:
+            log.exception("Restoring an entry failed")
+
+    def paste(self, item, plain=False):
+        """Direct paste: entry to the clipboard, give focus back, send the paste keystroke."""
+        if item is None:
+            return
+        if self.info.get(item.data(ID), (False, False))[1]:
+            self.hint.setText("The files of this entry no longer exist, it cannot be pasted.")  # H4
+            self.hint.show()
+            return
+        self.restore(item, plain)
+        self.hide()
+        if ns_app():
+            ns_app().hide_(None)  # macOS only returns focus to the previous app when this app hides
+        if self.send_paste:
+            QTimer.singleShot(PASTE_DELAY_MS, self.send_keystroke)
+
+    def send_keystroke(self):
+        try:
+            self.send_paste()
+        except Exception:
+            log.exception("Sending the paste keystroke failed")
+
+    def popup(self):
+        """Hotkey: show the window at the mouse pointer, kept inside the screen."""
+        self.exists.clear()
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self.refresh()  # always: files may have been deleted since the last refresh (H4)
+        pos = QCursor.pos()
+        geo = (QApplication.screenAt(pos) or QApplication.primaryScreen()).availableGeometry()
+        self.move(max(geo.left(), min(pos.x(), geo.right() - self.width())),
+                  max(geo.top(), min(pos.y(), geo.bottom() - self.height())))
+        self.show_front()
+        self.search.setFocus()
+
+    def show_front(self):
+        self.hint.setText(PASTE_HINT)  # P7
+        self.hint.setVisible(self.send_paste is None)
+        if ns_app():
+            ns_app().activateIgnoringOtherApps_(True)  # a background app cannot raise its window otherwise
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+
+def hotkey_pynput(win):
+    """Linux/X11: hotkey listener thread and XTest paste via pynput. Returns the paste function."""
+    if not any(m in win.hotkey_spec for m in ("<ctrl>", "<alt>", "<cmd>", "<shift>")):
+        raise ValueError("a hotkey needs a modifier (<ctrl>, <alt>, <cmd> or <shift>), else typing opens the picker")
+    from pynput import keyboard
+    listener = keyboard.GlobalHotKeys({win.hotkey_spec: win.hotkey.emit})  # ValueError on a bad hotkey
+    listener.daemon = True
+    listener.start()
+    win.listener = listener
+    kb = keyboard.Controller()
+
+    def send_paste():
+        with kb.pressed(keyboard.Key.ctrl):
+            kb.tap("v")
+    return send_paste
+
+
+def hotkey_mac(win):
+    """macOS: CGEventTap that swallows the hotkey, and CGEvent paste, both on the main thread.
+
+    pynput is not used here: its listener thread and controller query the keyboard layout
+    concurrently, which crashed Python (segfault in keycode_context). The tap swallows the
+    hotkey because many apps use Cmd+Shift+V themselves (paste and match style)."""
+    import Quartz
+    # shortcut: key code 9 is the V key on QWERTY/QWERTZ, map it via the layout for Dvorak & co.
+    key_v = 9
+    mods = (Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskShift
+            | Quartz.kCGEventFlagMaskAlternate | Quartz.kCGEventFlagMaskControl)
+    wanted = Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskShift
+
+    def on_event(proxy, event_type, event, refcon):
+        if event_type in (Quartz.kCGEventTapDisabledByTimeout, Quartz.kCGEventTapDisabledByUserInput):
+            Quartz.CGEventTapEnable(tap, True)  # macOS switches slow taps off
+            return event
+        try:
+            if (Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode) == key_v
+                    and Quartz.CGEventGetFlags(event) & mods == wanted):
+                if not Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventAutorepeat):
+                    # Deferred: the tap blocks all keyboard input until it returns.
+                    QTimer.singleShot(0, win.popup)
+                return None  # swallowed: the front app does not see the hotkey
+        except Exception:
+            log.exception("Keyboard tap failed")  # an exception escaping into pyobjc could kill the app
+        return event
+
+    tap = Quartz.CGEventTapCreate(Quartz.kCGSessionEventTap, Quartz.kCGHeadInsertEventTap,
+                                  Quartz.kCGEventTapOptionDefault, Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown),
+                                  on_event, None)
+    if tap is None:
+        # Shows the system prompts and lists the program macOS really checks (usually the terminal app).
+        for request in ("CGRequestListenEventAccess", "CGRequestPostEventAccess"):
+            getattr(Quartz, request, lambda: None)()
+        raise RuntimeError("no Accessibility permission. Allow it in System Settings > Privacy & Security > "
+                           "Accessibility (and Input Monitoring) for the program that runs Python, "
+                           "quit that program completely and start again")
+    source = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
+    Quartz.CFRunLoopAddSource(Quartz.CFRunLoopGetMain(), source, Quartz.kCFRunLoopCommonModes)
+    Quartz.CGEventTapEnable(tap, True)
+    win.key_tap = (tap, source, on_event)  # keep them alive
+
+    def send_paste():
+        for down in (True, False):
+            event = Quartz.CGEventCreateKeyboardEvent(None, key_v, down)
+            Quartz.CGEventSetFlags(event, Quartz.kCGEventFlagMaskCommand)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+    return send_paste
+
+
+def start_hotkey(win):
+    """Sets up the global hotkey and the paste keystroke. Returns False in clipboard-only mode."""
+    try:
+        win.send_paste = hotkey_mac(win) if MAC else hotkey_pynput(win)
+    except Exception as e:  # library missing, no X display reachable, or invalid hotkey setting
+        win.send_paste = None
+        log.warning("Global hotkey %s unavailable, open the window from the tray icon: %s", win.hotkey_spec, e)
+        return False
+    log.info("Global hotkey %s active", win.hotkey_spec)
+    return True
+
+
+def autostart_file():
+    """O2: the per-user login item this app creates (XDG autostart on Linux, LaunchAgent on macOS)."""
+    if MAC:
+        return os.path.expanduser("~/Library/LaunchAgents/local.clipboard.plist")
+    config = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericConfigLocation)
+    return os.path.join(config, "autostart", "clipboard.desktop")
+
+
+def desktop_quote(arg):
+    """Quotes one argument for an Exec line (Desktop Entry spec: escape \\ " ` $, then \\ again, % as %%)."""
+    for char in '\\"`$':
+        arg = arg.replace(char, "\\" + char)
+    return '"' + arg.replace("\\", "\\\\").replace("%", "%%") + '"'
+
+
+def set_autostart(on, path=None, db=None):
+    """Creates or removes the login item; it starts this interpreter with this script (and --db if given)."""
+    path = path or autostart_file()
+    if not on:
+        if os.path.exists(path):
+            os.remove(path)
+        log.info("Autostart off")
+        return
+    # same interpreter, script and database as this start
+    command = [sys.executable, os.path.abspath(__file__)] + (["--db", os.path.abspath(db)] if db else [])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if MAC:
+        with open(path, "wb") as f:
+            plistlib.dump({"Label": "local.clipboard", "ProgramArguments": command, "RunAtLoad": True}, f)
+    else:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f'[Desktop Entry]\nType=Application\nName=Clipboard\nComment=Clipboard history\n'
+                    f'Exec={" ".join(map(desktop_quote, command))}\nX-GNOME-Autostart-enabled=true\n')
+    log.info("Autostart on: %s", path)
+
+
+def settings_dialog(win):
+    """O1: history size, size limit, hotkey and autostart. Values apply at once and are kept in settings.ini."""
+    dialog = QDialog(win)
+    dialog.setWindowTitle("Clipboard settings")
+    form = QFormLayout(dialog)
+    size = QSpinBox(minimum=100, maximum=MAX_ITEMS, value=win.max_items)
+    limit = QSpinBox(minimum=1, maximum=200, value=win.max_bytes // (1024 * 1024), suffix=" MB")
+    hotkey = QLineEdit(win.hotkey_spec, enabled=not MAC)
+    hotkey.setToolTip("Cmd+Shift+V, fixed on macOS in this version" if MAC else
+                      "pynput syntax, e.g. <cmd>+v (cmd = Super key) or <ctrl>+<alt>+v")
+    autostart = QCheckBox(checked=os.path.exists(autostart_file()))
+    form.addRow("History size (entries)", size)
+    form.addRow("Size limit per entry", limit)
+    form.addRow("Hotkey", hotkey)
+    form.addRow("Start at login", autostart)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    form.addRow(buttons)
+    if not dialog.exec():
+        return
+    old_hotkey = win.hotkey_spec
+    win.settings.setValue("history_size", size.value())
+    win.settings.setValue("max_entry_mb", limit.value())
+    if not MAC:
+        win.settings.setValue("hotkey", hotkey.text().strip())
+    win.settings.sync()
+    win.load_settings()
+    log.info("Settings saved: history size %d, size limit %d MB, hotkey %s",
+             win.max_items, limit.value(), win.hotkey_spec)
+    if win.hotkey_spec != old_hotkey:
+        if win.listener:
+            win.listener.stop()
+        if not start_hotkey(win):  # invalid: back to the previous hotkey
+            rejected = win.hotkey_spec
+            win.settings.setValue("hotkey", old_hotkey)
+            win.load_settings()
+            state = f"{old_hotkey} stays active" if start_hotkey(win) else "no hotkey is active"
+            QMessageBox.warning(win, "Clipboard", f"The hotkey {rejected} cannot be used, {state}. "
+                                                  "Details in clipboard.log.")
+    if autostart.isChecked() != os.path.exists(autostart_file()):
+        try:
+            set_autostart(autostart.isChecked(), db=win.db_arg)
+        except OSError as e:
+            log.error("Changing autostart failed: %s", e)
+            QMessageBox.warning(win, "Clipboard", f"Changing autostart failed: {e}")
+
+
+def setup_tray(app, win):
+    """P10, S2, S3: tray icon with Show, Pause recording, Clear history, Quit."""
+    style = app.style()
+    icons = (QIcon.fromTheme("edit-paste", style.standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView)),
+             style.standardIcon(QStyle.StandardPixmap.SP_MediaPause))
+    tray = QSystemTrayIcon(icons[win.paused], app)
+    tray.setToolTip("Clipboard (paused)" if win.paused else "Clipboard")
+    menu = QMenu()
+    menu.addAction("Show", win.show_front)
+    pause = menu.addAction("Pause recording")
+    pause.setCheckable(True)
+    pause.setChecked(win.paused)
+
+    def toggle_pause(paused):
+        win.set_paused(paused)
+        tray.setIcon(icons[paused])
+        tray.setToolTip("Clipboard (paused)" if paused else "Clipboard")
+    pause.toggled.connect(toggle_pause)
+
+    def clear():
+        if QMessageBox.question(None, "Clipboard", "Remove all unpinned entries?") == QMessageBox.StandardButton.Yes:
+            win.clear_history()
+    menu.addAction("Clear history", clear)
+    menu.addAction("Settings...", lambda: settings_dialog(win))
+    menu.addSeparator()
+    menu.addAction("Quit", app.quit)
+    tray.setContextMenu(menu)
+    tray.activated.connect(
+        lambda reason: win.show_front() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
+    tray.show()
+    win.tray_parts = (tray, menu)  # keep them alive
+
+
+def notify_running(name):
+    """O3: True if an instance already listens on `name`; it is asked to show its window."""
+    sock = QLocalSocket()
+    sock.connectToServer(name)
+    if not sock.waitForConnected(500):
+        return False
+    sock.write(b"show")
+    sock.waitForBytesWritten(500)
+    sock.disconnectFromServer()
+    return True
+
+
+def listen(name, on_show):
+    """O3: accepts the 'show' calls of later starts. Only call after notify_running() found no instance."""
+    QLocalServer.removeServer(name)  # stale socket file of a crashed instance
+    server = QLocalServer()
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    if not server.listen(name):
+        log.warning("Single instance check unavailable: %s", server.errorString())
+
+    def accept():
+        conn = server.nextPendingConnection()
+        conn.disconnected.connect(conn.deleteLater)
+        conn.close()
+        on_show()
+    server.newConnection.connect(accept)
+    return server
+
+
+def selftest(app):
+    """Runs the whole flow on Qt's in-memory clipboard (offscreen, real clipboard and settings untouched)."""
+    from PyQt6.QtTest import QTest
+    tmp = tempfile.TemporaryDirectory()
+    settings_path = os.path.join(tmp.name, "settings.ini")
+    db = open_db(":memory:")
+    win = Window(db, QSettings(settings_path, QSettings.Format.IniFormat))
+    cb = app.clipboard()
+    count = lambda where="1": db.execute(f"SELECT count(*) FROM items WHERE {where}").fetchone()[0]
+    label = lambda row: db.execute("SELECT label FROM items WHERE id=?", (win.list.item(row).data(ID),)).fetchone()[0]
+    top = lambda: label(0)
+    key = lambda k, mods=Qt.KeyboardModifier.NoModifier: QTest.keyClick(win.search, k, mods)
+
+    def copy(md):
+        cb.setMimeData(md)
+        app.processEvents()
+
+    def text_md(text, **extra):
+        md = QMimeData()
+        md.setText(text)
+        for name, data in extra.items():
+            md.setData(name, data)
+        return md
+
+    copy(text_md("hello"))
+    copy(text_md("world"))
+    copy(text_md("hello"))
+    assert count() == 2 and top() == "hello", "re-copy must move the entry up, not duplicate it"
+
+    copy(text_md("pw", **{"x-kde-passwordManagerHint": b"secret"}))
+    assert count() == 2, "password manager content must not be stored"
+
+    html = QMimeData()
+    html.setText("rich")
+    html.setHtml("<b>rich</b>")
+    copy(html)
+    rich_id = db.execute("SELECT max(id) FROM items").fetchone()[0]
+    assert load(db, rich_id).html() == "<b>rich</b>"
+
+    img = QImage(10, 20, QImage.Format.Format_RGB32)
+    img.fill(0xFF0000)
+    md = QMimeData()
+    md.setImageData(img)
+    copy(md)
+    assert count() == 4 and top() == "Image 10x20" and not win.list.item(0).icon().isNull()
+    assert win.preview.currentWidget() is win.preview_image, "image preview must show the picture"
+
+    win.restore(win.list.item(3))  # oldest entry: "world"
+    app.processEvents()
+    assert cb.text() == "world" and top() == "world" and count() == 4
+
+    win.restore(win.list.item(1))  # the image
+    app.processEvents()
+    restored = cb.mimeData().imageData()
+    assert restored.width() == 10 and restored.pixel(0, 0) == 0xFFFF0000 and count() == 4
+
+    win.search.setText("orl")
+    assert win.list.count() == 1 and top() == "world"
+    win.search.setText("%")
+    assert win.list.count() == 0, "% must be searched literally, not as a wildcard"
+    win.search.clear()
+    assert "Formats:" in win.preview_text.toPlainText() or win.preview.currentWidget() is win.preview_image
+
+    copy(text_md("  \n\t "))
+    assert count() == 4, "whitespace-only text must be ignored (C7)"
+    copy(text_md("big", **{"application/octet-stream": b"x" * (MAX_ENTRY_BYTES + 1)}))
+    assert count() == 4 and top() != "big", "oversized entries must be skipped as a whole (C9)"
+    copy(text_md("world"))  # back to a known clipboard for the paste test
+
+    # Hotkey from a foreign thread (like pynput) opens the window; Enter in the search pastes the top match.
+    pasted = []
+    win.send_paste = lambda: pasted.append(cb.text())
+    worker = threading.Thread(target=win.hotkey.emit)
+    worker.start()
+    worker.join()
+    QTest.qWait(50)
+    assert win.isVisible() and win.search.text() == "", "hotkey must open the window with an empty search"
+    assert win.hint.isHidden(), "no hint while direct paste works"
+    win.search.setText("hell")
+    key(Qt.Key.Key_Return)
+    QTest.qWait(PASTE_DELAY_MS + 200)
+    assert pasted == ["hello"] and not win.isVisible(), "Enter must restore the entry, hide, then paste"
+
+    # P4: Shift+Enter pastes plain text, the stored entry keeps its formatting
+    win.popup()
+    win.search.setText("rich")
+    key(Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    QTest.qWait(PASTE_DELAY_MS + 200)
+    assert pasted[-1] == "rich" and not cb.mimeData().hasHtml(), "Shift+Enter must paste plain text"
+    assert load(db, rich_id).html() == "<b>rich</b>" and top() == "rich", "plain paste must not strip the entry"
+
+    # P2: arrows move the selection while typing stays in the search field; P6: Delete removes
+    win.popup()
+    key(Qt.Key.Key_Down)
+    assert win.list.currentRow() == 1, "Down in the search field must select the next entry"
+    doomed = label(1)
+    key(Qt.Key.Key_Delete)
+    assert count() == 3 and count(f"label='{doomed}'") == 0, "Delete must remove the selected entry"
+    win.search.setText("o")
+    win.search.selectAll()
+    key(Qt.Key.Key_Delete)
+    assert count() == 3 and win.search.text() == "", "Delete on selected search text must only edit the search"
+
+    # Re-copy of known text adds formats it did not have (plain first, then rich from a browser)
+    copy(text_md("total"))
+    rich = QMimeData()
+    rich.setText("total")
+    rich.setHtml("<b>total</b>")
+    copy(rich)
+    assert count() == 4 and load(db, win.list.item(0).data(ID)).html() == "<b>total</b>"
+
+    # A clipboard change while the picker is open keeps the selection
+    win.popup()
+    win.list.setCurrentRow(2)
+    chosen = label(2)
+    copy(text_md("from another app"))
+    assert label(win.list.currentRow()) == chosen, "selection must survive a list rebuild"
+    win.hide()
+    with db:
+        db.execute("DELETE FROM items WHERE label IN ('total', 'from another app')")
+
+    # H4: a file entry whose file is gone is marked and not pasted
+    path = os.path.join(tmp.name, "file.txt")
+    open(path, "w").close()
+    copy(text_md(path, **{"text/uri-list": QUrl.fromLocalFile(path).toEncoded().data() + b"\r\n"}))
+    assert win.info[win.list.item(0).data(ID)] == (False, False) and path in win.preview_text.toPlainText()
+    os.remove(path)
+    win.popup()
+    assert win.info[win.list.item(0).data(ID)] == (False, True), "the picker must mark a file deleted since"
+    before = list(pasted)
+    win.paste(win.list.item(0))
+    QTest.qWait(PASTE_DELAY_MS + 50)
+    assert pasted == before and not win.hint.isHidden(), "missing file must not be pasted"
+
+    # H1/H3: pinned entries stay on top and do not count towards the history size
+    win.refresh()
+    win.list.setCurrentRow(count() - 1)
+    pinned_label = label(count() - 1)
+    win.toggle_pin(win.list.currentItem())
+    assert top() == pinned_label and win.info[win.list.item(0).data(ID)][0], "pinned entry must be on top"
+    win.max_items = 100
+    for i in range(105):
+        save(db, text_md(f"entry {i}", **{"text/html": b"x"}), max_items=win.max_items)
+    win.refresh()
+    assert count("pinned=0") == 100 and count("pinned=1") == 1 and top() == pinned_label
+    assert db.execute("SELECT count(*) FROM formats").fetchone()[0] <= 102, "trim must remove the formats too"
+    assert count("label='entry 4'") == 0 and count("label='entry 5'") == 1, "the oldest must go first"
+
+    # S2: pause records nothing, also not on resume, and is kept in the settings
+    win.set_paused(True)
+    copy(text_md("during pause"))
+    assert QSettings(settings_path, QSettings.Format.IniFormat).value("paused", type=bool)
+    win.set_paused(False)
+    win.capture()
+    assert count("label='during pause'") == 0, "content copied during the pause must not be recorded"
+
+    # S3: clear history keeps pinned entries
+    win.clear_history()
+    assert count() == 1 and top() == pinned_label
+
+    # P5: Alt+2 pastes the second visible entry
+    copy(text_md("second"))
+    copy(text_md("third"))
+    win.popup()
+    key(Qt.Key.Key_2, Qt.KeyboardModifier.AltModifier)
+    QTest.qWait(PASTE_DELAY_MS + 200)
+    assert pasted[-1] == "third", "Alt+2 must paste the second entry (the first is pinned)"
+
+    # P7: without direct paste the window shows the hint
+    win.send_paste = None
+    win.popup()
+    assert not win.hint.isHidden()
+    win.hide()
+
+    # A database of 0.7.0 or older gets the pinned column and keeps its entries
+    old_path = os.path.join(tmp.name, "old.db")
+    with sqlite3.connect(old_path) as old:
+        old.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, hash TEXT UNIQUE, "
+                          "text TEXT, thumb BLOB, label TEXT); INSERT INTO items(ts, hash, text, label) "
+                          "VALUES(1, 'h', 'old', 'old');")
+    old.close()
+    assert open_db(old_path).execute("SELECT label, pinned FROM items").fetchall() == [("old", 0)]
+
+    # O1: settings are clamped to their range and the size limit applies at once
+    for name, value in (("history_size", 9999), ("max_entry_mb", 0), ("hotkey", "<ctrl>+<alt>+v")):
+        win.settings.setValue(name, value)
+    win.load_settings()
+    assert win.max_items == MAX_ITEMS and win.max_bytes == 1024 * 1024
+    assert win.hotkey_spec == (HOTKEY if MAC else "<ctrl>+<alt>+v")
+    copy(text_md("two mb", **{"application/octet-stream": b"x" * (2 * 1024 * 1024)}))
+    assert count("label='two mb'") == 0, "the size limit setting must apply without restart"
+
+    # O1: the dialog shows the current values and OK stores the edited ones
+    def edit_and_ok():
+        dialog = app.activeModalWidget()
+        size, limit = dialog.findChildren(QSpinBox)
+        assert (size.value(), limit.value()) == (MAX_ITEMS, 1), "dialog must show the current values"
+        size.setValue(150)
+        limit.setValue(5)
+        dialog.accept()
+    QTimer.singleShot(100, edit_and_ok)
+    settings_dialog(win)
+    assert win.max_items == 150 and win.max_bytes == 5 * 1024 * 1024
+    assert QSettings(settings_path, QSettings.Format.IniFormat).value("max_entry_mb", type=int) == 5
+
+    # O2: autostart entry is created with this script and removed again (temp path, real login items untouched)
+    entry = os.path.join(tmp.name, "autostart", "clipboard.plist" if MAC else "clipboard.desktop")
+    set_autostart(True, entry)
+    with open(entry, "rb") as f:
+        assert os.path.abspath(__file__).encode() in f.read()
+    set_autostart(False, entry)
+    assert not os.path.exists(entry)
+    set_autostart(True, entry, db="history.db")
+    with open(entry, "rb") as f:
+        assert os.path.abspath("history.db").encode() in f.read(), "autostart must keep --db"
+    assert desktop_quote('/a b/$x "y" 100%\\') == '"/a b/\\\\$x \\\\"y\\\\" 100%%\\\\\\\\"'
+
+    # O1: a hand-edited typo in settings.ini falls back to the default instead of stopping the app
+    win.settings.setValue("history_size", "abc")
+    win.load_settings()
+    assert win.max_items == MAX_ITEMS
+    if not MAC:
+        win.hotkey_spec = "v"
+        try:
+            hotkey_pynput(win)
+            raise AssertionError("a hotkey without modifier must be rejected")
+        except ValueError:
+            pass
+
+    # O3: a second start finds the first one and makes it show its window
+    name = os.path.join(tmp.name, "instance")  # full path: a private socket, no clash with a running app
+    assert not notify_running(name)
+    shown = []
+    server = listen(name, lambda: shown.append(True))
+    if server.isListening():
+        assert notify_running(name)
+        QTest.qWait(100)
+        assert shown == [True], "the running instance must open its window"
+        server.close()
+    else:  # e.g. a sandbox without Unix sockets; the app then runs without the check
+        print("selftest: single instance part skipped, local sockets not allowed here")
+    print("selftest ok")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=f"Clipboard {VERSION} - clipboard history")
+    parser.add_argument("--db", help="history database file (default: per-user application data folder)")
+    parser.add_argument("--selftest", action="store_true", help="run the built-in test and exit")
+    args = parser.parse_args()
+    if args.selftest:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    # Plugins built for another Qt installation abort the process, so only PyQt6's own are used.
+    ignored = {name: os.environ.pop(name) for name in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH")
+               if name in os.environ}
+
+    app = QApplication(sys.argv[:1])
+    app.setApplicationName("Clipboard")
+    if args.selftest:
+        return selftest(app)
+
+    data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+    os.makedirs(data_dir, exist_ok=True)
+    os.chmod(data_dir, 0o700)  # S5, also for a folder that already existed: the history holds everything copied
+    # O4: about 1 MB per file, clipboard.log plus 3 old ones
+    log_file = logging.handlers.RotatingFileHandler(os.path.join(data_dir, "clipboard.log"), maxBytes=1024 * 1024,
+                                                    backupCount=3, encoding="utf-8")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        handlers=[log_file, logging.StreamHandler()])
+    # O3: socket in the private runtime folder ($XDG_RUNTIME_DIR), not /tmp where other users could block it.
+    # shortcut: two starts in the same ~0.5 s can both run, add a QLockFile if that shows up in practice
+    instance = os.path.join(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation),
+                            "Clipboard.sock")
+    if notify_running(instance):
+        log.info("Clipboard is already running, its window was opened")
+        return 0
+    db_path = args.db or os.path.join(data_dir, "history.db")
+    # PyQt6 aborts the whole app on an exception in a slot; log it instead and keep recording.
+    sys.excepthook = lambda *exc: log.error("Unhandled error", exc_info=exc)
+    log.info("Clipboard %s started, database: %s", VERSION, db_path)
+    for name, value in ignored.items():
+        log.info("Ignored %s=%s (plugins of another Qt installation)", name, value)
+
+    db = open_db(db_path)
+    os.chmod(db_path, 0o600)  # --db may point outside the private folder
+    win = Window(db, QSettings(os.path.join(data_dir, "settings.ini"), QSettings.Format.IniFormat))
+    if win.paused:
+        log.info("Recording is paused (tray menu: Pause recording)")
+    win.db_arg = args.db
+    server = listen(instance, win.show_front)  # noqa: F841 - must live as long as the app
+    start_hotkey(win)
+    if QSystemTrayIcon.isSystemTrayAvailable():
+        app.setQuitOnLastWindowClosed(False)  # closing the window keeps recording, quit via tray
+        setup_tray(app, win)
+    else:
+        log.warning("No system tray available: closing the window quits the app")
+    win.show_front()
+    code = app.exec()
+    log.info("Clipboard stopped")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

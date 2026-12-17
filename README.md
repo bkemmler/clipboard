@@ -1,0 +1,167 @@
+# Clipboard
+
+Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.11.0
+(milestone 3, operation, see `REQUIREMENTS.md`).
+
+## Purpose
+
+Records everything that is copied to the clipboard (text, images, files and all
+other formats the source application offers) and keeps the last 500 entries
+plus any pinned ones. A global hotkey opens the history at the mouse pointer;
+Enter pastes the selected entry straight into the application you were working in.
+
+## Requirements
+
+- Python 3.9 or newer
+- PyQt6, plus pynput on Linux and pyobjc on macOS
+  - Debian 13: `sudo apt install python3-pyqt6 python3-pynput libxcb-cursor0`
+  - macOS (Homebrew Python refuses global pip installs, so use a virtual environment):
+    `python3 -m venv ~/.venvs/clipboard && ~/.venvs/clipboard/bin/pip install PyQt6 pyobjc-framework-Quartz`,
+    then start with `~/.venvs/clipboard/bin/python clipboard.py`
+- macOS: allow **Accessibility** and **Input Monitoring** in System Settings >
+  Privacy & Security for the program that starts Python (Terminal, iTerm, ...),
+  then restart the app. Without it the hotkey does nothing and Enter only puts
+  the entry on the clipboard; the window shows a hint and the log says so. On a
+  start without permission the app asks macOS, which shows its prompts and adds
+  the right program to both lists; switch it on there, quit that program
+  completely (Cmd+Q) and start again.
+
+## Usage
+
+```bash
+python3 clipboard.py
+```
+
+A window with the history opens and a tray icon appears. Closing the window or
+clicking outside it keeps the recording running. Only one instance runs per
+user: starting the app again opens the window of the running one and exits.
+
+To start Clipboard at login, tick **Start at login** in the settings dialog. The
+app writes `~/.config/autostart/clipboard.desktop` (Linux) or
+`~/Library/LaunchAgents/local.clipboard.plist` (macOS) with the Python and
+script path it was started from (and `--db` if given), and removes the file
+when you untick it. After moving the script or the virtual environment, untick
+and tick it again. The window also opens after login. macOS: started at login,
+Python itself may need the Accessibility permission (not tested yet).
+
+### Picker
+
+The left side lists the entries: pinned entries (bold, ★) first, then the
+history, newest first. Each line shows the time (or date) of capture, a type
+icon or thumbnail, and the start of the text. The right side previews the
+selected entry: full text, the image, the file paths, and the stored formats.
+
+| Key / action                          | Effect                                                     |
+|---------------------------------------|------------------------------------------------------------|
+| Super+V (Linux), Cmd+Shift+V (macOS)  | Opens the picker at the mouse pointer with an empty search. |
+| Typing                                | Filters the list by text.                                  |
+| Up / Down / Page Up / Page Down       | Selects an entry (also while typing in the search).       |
+| Enter, double-click                   | Pastes the entry into the previously active app.           |
+| Shift+Enter                           | Pastes the entry as plain text (without formatting).       |
+| Alt+1 ... Alt+9 (Option on macOS)     | Pastes the entry at that position.                         |
+| Ctrl+P (Cmd+P on macOS)               | Pins or unpins the entry.                                  |
+| Delete                                | Deletes the entry. In the search field only when the cursor is at the end of the text. |
+| Right click                           | Menu: Paste, Paste as plain text, Pin/Unpin, Delete.       |
+| Esc, click outside                    | Hides the picker.                                          |
+
+Pasting sends Ctrl+V (Linux) or Cmd+V (macOS). Linux terminals need
+Ctrl+Shift+V: there the entry is on the clipboard and you press that yourself.
+A file entry whose files no longer exist is shown struck through and cannot be
+pasted.
+
+### Settings dialog
+
+| Field                 | Meaning                                                              |
+|-----------------------|----------------------------------------------------------------------|
+| History size          | Unpinned entries kept, 100 to 500. Applies with the next copy.       |
+| Size limit per entry  | 1 to 200 MB, all formats of an entry together. Applies at once.      |
+| Hotkey (Linux)        | pynput syntax, e.g. `<cmd>+v` (Super+V) or `<ctrl>+<alt>+v`; needs at least one of `<ctrl>`, `<alt>`, `<cmd>`, `<shift>`. Applies at once; an invalid hotkey is rejected with a message and the previous one stays. Fixed to Cmd+Shift+V on macOS. |
+| Start at login        | Creates or removes the autostart entry (see Usage).                  |
+
+### Tray menu
+
+| Item             | Effect                                                                   |
+|------------------|--------------------------------------------------------------------------|
+| Show             | Opens the window.                                                        |
+| Pause recording  | Stops recording until switched off again, also across restarts. The tray icon shows a pause symbol. |
+| Clear history    | After one confirmation, removes all entries except the pinned ones.      |
+| Settings...      | Opens the settings dialog (see below).                                   |
+| Quit             | Stops the app.                                                           |
+
+## Parameters
+
+| Parameter    | Meaning                                                              |
+|--------------|----------------------------------------------------------------------|
+| `--db PATH`  | History database file. Default: per-user application data folder.    |
+| `--selftest` | Runs the built-in test on an in-memory clipboard and exits.          |
+
+## Output and settings
+
+| File            | Linux                          | macOS                                      |
+|-----------------|--------------------------------|--------------------------------------------|
+| `history.db`    | `~/.local/share/Clipboard/`    | `~/Library/Application Support/Clipboard/` |
+| `clipboard.log` | same folder                    | same folder                                |
+| `settings.ini`  | same folder                    | same folder                                |
+
+The log records start, stop, settings changes, errors and skipped content (size
+only, never the content). It rotates at 1 MB and keeps three old files
+(`clipboard.log.1` to `.3`).
+
+`settings.ini` keys (written by the tray menu and the settings dialog):
+
+| Key            | Meaning                                                    |
+|----------------|------------------------------------------------------------|
+| `paused`       | `true` while recording is paused.                          |
+| `history_size` | Unpinned entries kept, 100 to 500, default 500.            |
+| `max_entry_mb` | Size limit per entry in MB, 1 to 200, default 20.          |
+| `hotkey`       | Linux only, pynput syntax, default `<cmd>+v`.              |
+
+Values outside the range are clamped; a value that is not a number falls back
+to the default (log warning). Edit the file only with the app stopped.
+
+The database is SQLite and unencrypted. It contains everything that was copied.
+At every start the folder is set to access for the current user only (700) and
+the database file to 600, also with `--db`. Deleted entries are overwritten in
+the file (SQLite `secure_delete`). Databases of older versions are upgraded
+automatically. The database of the predecessor ClipHistory 0.1.0
+(`.../ClipHistory/`) is not taken over.
+
+## Behaviour and limits
+
+- Content marked as secret by a password manager (KeePassXC, 1Password and
+  others) is not recorded.
+- Copying the same text or picture again moves the existing entry to the top;
+  it keeps the formats stored so far and adds new ones (e.g. HTML when the same
+  text is copied again from a browser).
+- Whether the files of a file entry still exist is checked each time the
+  picker opens.
+- Unexpected errors are written to the log; the app keeps running.
+- Empty or whitespace-only text is not recorded.
+- Content larger than the size limit (default 20 MB, all formats together) is
+  not recorded; the log gets one line with the size, never the content.
+- Copied files are stored as references (paths), not their contents.
+- The wait before the paste keystroke (`PASTE_DELAY_MS`, 150 ms) is a
+  constant in the script.
+- Single instance uses the local socket `Clipboard.sock` in the per-user
+  runtime folder (`$XDG_RUNTIME_DIR` on Linux). If it cannot be created, the
+  log says so and the app runs without the check. Two starts within about half
+  a second can both run.
+- Lowering the history size removes the oldest unpinned entries with the next
+  copy, without asking.
+- The image preview is fitted when an entry is selected, not when the window
+  is resized.
+- `QT_PLUGIN_PATH` and `QT_QPA_PLATFORM_PLUGIN_PATH` are ignored (logged at
+  start): when they point to the plugins of another Qt installation, such as an
+  app bundling PySide6, PyQt6 aborts with "two sets of Qt binaries".
+- If pynput/pyobjc is missing or the display cannot be reached, the app runs
+  without hotkey (log warning); the tray icon still opens the window.
+- Linux: the hotkey is observed, not exclusively grabbed, so the active app
+  and the desktop also see Super+V.
+- macOS: hotkey and paste use the system APIs (CGEventTap, CGEvent) on the
+  main thread; pynput crashed there. The tap swallows Cmd+Shift+V, so apps
+  that use it themselves (paste and match style) no longer get it while
+  Clipboard runs. Hotkey and paste use the key code of V on QWERTY/QWERTZ
+  layouts.
+- macOS: the clipboard is polled twice a second, because macOS has no change
+  notification for background apps.
+- Wayland sessions are not supported.
