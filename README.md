@@ -200,7 +200,7 @@ automatically. The database of the predecessor ClipHistory 0.1.0
 ### Publishing a release
 
 `.github/workflows/release.yml` runs when a version tag is pushed. It runs the
-self-test on Debian 13 and macOS 14, builds the Debian package
+self-test on Debian 13 and the current macOS runner (Apple Silicon), builds the Debian package
 (`packaging/build-deb.sh`) and the macOS app (`packaging/build-mac.sh`) and
 attaches both to a new GitHub release. The tag must match `VERSION` in
 `clipboard.py`, otherwise the run stops.

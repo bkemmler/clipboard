@@ -29,7 +29,7 @@ jobs:
           path: dist/*.deb
 
   macos:
-    runs-on: macos-14  # Apple Silicon
+    runs-on: macos-latest  # Apple Silicon; follows GitHub's supported image (macos-14 was retired)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
