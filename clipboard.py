@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS).
 
-Version: 0.13.0
+Version: 0.14.0
 Changelog:
+  0.14.0 2026-12-18  Modern look: two-line rows (bold name or first line, grey snippet, image size or
+                     file paths; thumbnail or type icon; time, star and Alt+1..9 on the right),
+                     rounded style, follows the system light/dark setting and accent colour, own
+                     icon (clipboard.svg) for window, tray, Debian menu and macOS app. The rename
+                     editor starts with the shown title.
   0.13.0 2026-12-17  Rename entries: F2 or "Rename..." in the context menu edits the name in the row
                      (Enter saves, Esc cancels, empty name shows the preview again). The name is shown
                      in bold, found by the search, kept on re-copy and never changes what is pasted.
@@ -61,15 +66,17 @@ import tempfile
 import threading
 import time
 
-from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QSettings, QSize, QStandardPaths, Qt,
-                          QTimer, QUrl, pyqtSignal)
-from PyQt6.QtGui import QColor, QCursor, QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QRect, QSettings, QSize, QStandardPaths,
+                          Qt, QTimer, QUrl, pyqtSignal)
+from PyQt6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPalette, QPixmap,
+                         QShortcut)
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit,
-                             QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QSpinBox, QSplitter,
-                             QStackedWidget, QStyle, QStyledItemDelegate, QSystemTrayIcon, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QLabel,
+                             QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QSpinBox,
+                             QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+                             QSystemTrayIcon, QVBoxLayout, QWidget)
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -88,6 +95,17 @@ PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V
               "Privacy & Security, then restart Clipboard." if MAC else
               "Direct paste is off (see clipboard.log): the entry goes to the clipboard, press Ctrl+V.")
 ID = Qt.ItemDataRole.UserRole
+SNIPPET, STAMP, BADGE = (Qt.ItemDataRole(Qt.ItemDataRole.UserRole + n) for n in (1, 2, 3))  # P12 row parts
+ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clipboard.svg")
+STYLE = """
+QLineEdit#search { padding: 6px 10px; border: 1px solid palette(mid); border-radius: 8px; background: palette(base); }
+QLineEdit#search:focus { border-color: palette(highlight); }
+QListWidget, QPlainTextEdit, QStackedWidget > QLabel { border: 1px solid palette(midlight); border-radius: 8px;
+    background: palette(base); }
+QListWidget::item { border-radius: 6px; }
+QListWidget::item:selected { background: palette(highlight); }
+QSplitter::handle { width: 8px; background: transparent; }
+"""
 
 log = logging.getLogger("clipboard")
 
@@ -230,12 +248,59 @@ def load(db, item_id):
     return md
 
 
-class NameEditor(QStyledItemDelegate):
-    """Edits only the name of an entry in its row; the row text (time, star, label) is never edited."""
+class Row(QStyledItemDelegate):
+    """P12: draws an entry as a two-line card; P11: edits only its name (the row text is never edited)."""
+    HEIGHT, ICON, RIGHT = 52, 32, 84  # pixels: row height, thumbnail, right column (time, star, Alt+n)
 
     def __init__(self, win):
         super().__init__(win.list)
         self.win = win
+
+    def sizeHint(self, option, index):
+        return QSize(0, self.HEIGHT)  # fixed, so uniformItemSizes keeps the picker fast (O6)
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        icon = QIcon(opt.icon)  # a copy: opt.icon is a reference that the next line empties
+        opt.text, opt.icon = "", QIcon()
+        widget = option.widget
+        widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)  # background only
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        main = opt.palette.color(QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text)
+        if index.data(Qt.ItemDataRole.ForegroundRole) is not None and not selected:
+            main = index.data(Qt.ItemDataRole.ForegroundRole).color()  # H4: missing files in grey
+        grey = QColor(main)
+        grey.setAlphaF(0.6)
+        r = option.rect.adjusted(10, 6, -10, -6)
+        icon.paint(painter, QRect(r.left(), r.center().y() - self.ICON // 2, self.ICON, self.ICON))
+        half = r.height() // 2
+        text_rect = QRect(r.left() + self.ICON + 10, r.top(), r.width() - self.ICON - 10 - self.RIGHT, half)
+        right = QRect(r.right() - self.RIGHT + 8, r.top(), self.RIGHT - 8, half)
+        title_font = QFont(opt.font)  # keeps the strike-out of missing files
+        title_font.setBold(True)
+        small = QFont(opt.font)
+        small.setBold(False)
+        if small.pointSizeF() > 0:
+            small.setPointSizeF(small.pointSizeF() * 0.9)
+        else:  # font given in pixels
+            small.setPixelSize(max(1, int(small.pixelSize() * 0.9)))
+        painter.save()
+        for font, color, rect, text, align in (
+                (title_font, main, text_rect, index.data(Qt.ItemDataRole.DisplayRole), Qt.AlignmentFlag.AlignLeft),
+                (small, grey, text_rect.translated(0, half), index.data(SNIPPET), Qt.AlignmentFlag.AlignLeft),
+                (small, grey, right, index.data(STAMP), Qt.AlignmentFlag.AlignRight),
+                (small, grey, right.translated(0, half), index.data(BADGE), Qt.AlignmentFlag.AlignRight)):
+            painter.setFont(font)
+            painter.setPen(color)
+            painter.drawText(rect, align | Qt.AlignmentFlag.AlignVCenter,
+                             QFontMetrics(font).elidedText(text or "", Qt.TextElideMode.ElideRight, rect.width()))
+        painter.restore()
+
+    def updateEditorGeometry(self, editor, option, index):
+        r = option.rect
+        editor.setGeometry(r.left() + self.ICON + 16, r.top() + 4, r.width() - self.ICON - 22 - self.RIGHT,
+                           r.height() // 2 + 2)  # over the title line, the snippet stays visible
 
     def createEditor(self, parent, option, index):
         editor = super().createEditor(parent, option, index)
@@ -243,13 +308,13 @@ class NameEditor(QStyledItemDelegate):
         return editor
 
     def setEditorData(self, editor, index):
-        name, label = self.win.db.execute("SELECT name, label FROM items WHERE id=?",
-                                          (index.data(ID),)).fetchone() or ("", "")
-        editor.setText(name or label[:MAX_NAME])  # without a name start from the preview, typing replaces it
+        editor.setText(index.data(Qt.ItemDataRole.DisplayRole)[:MAX_NAME])  # the name or the title, typing replaces it
+        editor.setProperty("start", editor.text())
         editor.selectAll()
 
     def setModelData(self, editor, model, index):
-        self.win.rename(index.data(ID), editor.text())  # stored in the database, not in the row text
+        if editor.text() != editor.property("start"):  # Enter on the untouched title stores no name
+            self.win.rename(index.data(ID), editor.text())  # stored in the database, not in the row text
 
 
 class Window(QWidget):
@@ -268,13 +333,14 @@ class Window(QWidget):
         self.listener = None  # Linux: the pynput hotkey thread
         self.db_arg = None  # --db of this start, passed on to the autostart entry
         self.setWindowTitle(f"Clipboard {VERSION}")
-        self.resize(800, 500)
-        self.search = QLineEdit(placeholderText="Search...")
+        self.resize(820, 580)  # about 9 rows (P12)
+        self.search = QLineEdit(placeholderText="Search...", objectName="search")  # styled, see STYLE
         self.list = QListWidget(uniformItemSizes=True)  # O6: 500 rows of mixed fonts took ~0.3 s to measure
-        self.list.setIconSize(QSize(48, 48))
+        self.list.setIconSize(QSize(Row.ICON, Row.ICON))
+        self.list.setSpacing(1)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)  # rename only via F2 / menu
-        self.list.setItemDelegate(NameEditor(self))
+        self.list.setItemDelegate(Row(self))
         # after renaming (saved or cancelled) typing goes to the search again
         self.list.itemDelegate().closeEditor.connect(lambda *_: QTimer.singleShot(0, self.end_rename))  # after Qt left EditingState
         self.preview_text = QPlainTextEdit(readOnly=True)
@@ -377,17 +443,32 @@ class Window(QWidget):
         self.list.clear()
         self.info.clear()
         pattern = self.search.text().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        rows = self.db.execute(
-            "SELECT id, coalesce(name, label), thumb, ts, pinned, text IS NOT NULL, "
-            "(SELECT data FROM formats WHERE item_id=items.id AND mime='text/uri-list'), name IS NOT NULL "
+        rows = self.db.execute(  # O6: only the start of long texts, the row shows two lines
+            "SELECT id, name, label, thumb, ts, pinned, substr(text, 1, 400), "
+            "(SELECT data FROM formats WHERE item_id=items.id AND mime='text/uri-list') "
             "FROM items WHERE coalesce(text, label) LIKE ?1 ESCAPE '\\' OR name LIKE ?1 ESCAPE '\\' "
             "ORDER BY pinned DESC, ts DESC, id DESC", (f"%{pattern}%",))
         style, today = self.style(), time.strftime("%Y-%m-%d")
-        for item_id, label, thumb, ts, pinned, has_text, uris, named in rows:
-            missing = uris is not None and not all(map(self.file_exists, local_paths(uris)))
+        alt = "⌥" if MAC else "Alt+"
+        for n, (item_id, name, label, thumb, ts, pinned, text, uris) in enumerate(rows):
+            paths = local_paths(uris) if uris is not None else []
+            missing = uris is not None and not all(map(self.file_exists, paths))
             day = time.strftime("%Y-%m-%d", time.localtime(ts))
-            stamp = time.strftime("%H:%M", time.localtime(ts)) if day == today else day
-            item = QListWidgetItem(f"{stamp}   {'★ ' if pinned else ''}{label}")
+            if paths:  # P12: top line name or first line, below more text, the image size or the paths
+                title, snippet = ", ".join(os.path.basename(p.rstrip("/")) or p for p in paths), "  ".join(paths)
+            elif text:
+                first, _, rest = text.strip().partition("\n")
+                title, snippet = " ".join(first.split()) or "(blank)", " ".join(rest.split())
+            elif thumb:
+                title, snippet = "Image", label.removeprefix("Image ") + " pixels"
+            else:
+                title, snippet = "Application data", label
+            if name:
+                title, snippet = name, " ".join(f"{title} {snippet}".split()) if text and not paths else snippet
+            item = QListWidgetItem(title)
+            item.setData(SNIPPET, snippet)
+            item.setData(STAMP, time.strftime("%H:%M", time.localtime(ts)) if day == today else day)
+            item.setData(BADGE, ("★  " if pinned else "") + (f"{alt}{n + 1}" if n < 9 else ""))
             item.setData(ID, item_id)
             item.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
                             + (" - files no longer exist" if missing else ""))
@@ -396,14 +477,13 @@ class Window(QWidget):
                 pixmap.loadFromData(thumb)
                 item.setIcon(QIcon(pixmap))
             else:  # P8: type icon
-                kind = (QStyle.StandardPixmap.SP_DirIcon if uris else QStyle.StandardPixmap.SP_FileIcon if has_text
+                kind = (QStyle.StandardPixmap.SP_DirIcon if uris else QStyle.StandardPixmap.SP_FileIcon if text
                         else QStyle.StandardPixmap.SP_DriveHDIcon)
                 item.setIcon(style.standardIcon(kind))
-            font = item.font()
-            font.setBold(bool(pinned or named))  # pinned ones also have the star
-            font.setStrikeOut(missing)  # H4
-            item.setFont(font)
-            if missing:
+            if missing:  # H4
+                font = item.font()
+                font.setStrikeOut(True)
+                item.setFont(font)
                 item.setForeground(QColor("gray"))
             self.info[item_id] = (bool(pinned), missing)
             self.list.addItem(item)
@@ -488,12 +568,12 @@ class Window(QWidget):
 
     def rename(self, item_id, text):
         """Stores a name (one line, trimmed, at most MAX_NAME characters); an empty name shows the preview again."""
-        row = self.db.execute("SELECT name, label FROM items WHERE id=?", (item_id,)).fetchone()
+        row = self.db.execute("SELECT name FROM items WHERE id=?", (item_id,)).fetchone()
         if row is None:  # deleted meanwhile
             return
         name = " ".join(text.split())[:MAX_NAME] or None
-        if name == row[0] or (row[0] is None and name == " ".join(row[1][:MAX_NAME].split())):
-            return  # unchanged, or the untouched preview the editor started with
+        if name == row[0]:
+            return
         with self.db:
             self.db.execute("UPDATE items SET name=? WHERE id=?", (name, item_id))
         log.info("Entry %d %s", item_id, "renamed" if name else "name removed")  # O4: never the name itself
@@ -743,11 +823,49 @@ def settings_dialog(win):
             QMessageBox.warning(win, "Clipboard", f"Changing autostart failed: {e}")
 
 
+def apply_look(app):
+    """P12: Fusion with rounded styling, follows the system light/dark setting, keeps the system accent colour."""
+    app.setStyle("Fusion")
+    app.setWindowIcon(app_icon(app))
+    def update(*_):
+        # Only a light platform palette in dark mode is replaced (Linux themes without a dark palette); macOS and
+        # GTK supply dark ones themselves, and a palette set by the app would stop Qt from following the system.
+        # shortcut: on Linux the dark setting is only known through the desktop portal or the GTK theme;
+        # without them Qt reports "Unknown" and the light palette stays, set QT_QPA_PLATFORMTHEME=gtk3 then
+        dark = app.styleHints().colorScheme() == Qt.ColorScheme.Dark
+        if update.replaced and not dark:
+            app.setPalette(QPalette())  # empty palette = back to the platform's own, which follows the system again
+            update.replaced = False
+        elif (not MAC and not update.replaced and dark
+              and app.palette().color(QPalette.ColorRole.Window).lightness() > 128):
+            palette = QPalette(app.palette())  # keeps the platform's accent (highlight) colour
+            for role, value in ((QPalette.ColorRole.Window, "#202124"), (QPalette.ColorRole.Base, "#2b2c2f"),
+                                (QPalette.ColorRole.AlternateBase, "#323336"), (QPalette.ColorRole.Button, "#2f3033"),
+                                (QPalette.ColorRole.Text, "#e8e8e8"), (QPalette.ColorRole.WindowText, "#e8e8e8"),
+                                (QPalette.ColorRole.ButtonText, "#e8e8e8"), (QPalette.ColorRole.Mid, "#55575b"),
+                                (QPalette.ColorRole.Midlight, "#3c3d41"), (QPalette.ColorRole.PlaceholderText, "#9a9a9a"),
+                                (QPalette.ColorRole.ToolTipBase, "#2b2c2f"), (QPalette.ColorRole.ToolTipText, "#e8e8e8")):
+                palette.setColor(role, QColor(value))
+            app.setPalette(palette)
+            update.replaced = True
+        app.setStyleSheet(STYLE)  # again, so palette(...) in the style sheet takes the new colours
+    update.replaced = False
+    update()
+    app.styleHints().colorSchemeChanged.connect(update)
+
+
+def app_icon(app):
+    """The own icon (clipboard.svg next to the script), or a theme icon if Qt's SVG support is missing."""
+    icon = QIcon(ICON_FILE)
+    if icon.pixmap(32, 32).isNull():
+        icon = QIcon.fromTheme("edit-paste", app.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView))
+    return icon
+
+
 def setup_tray(app, win):
     """P10, S2, S3: tray icon with Show, Pause recording, Clear history, Quit."""
     style = app.style()
-    icons = (QIcon.fromTheme("edit-paste", style.standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView)),
-             style.standardIcon(QStyle.StandardPixmap.SP_MediaPause))
+    icons = (app_icon(app), style.standardIcon(QStyle.StandardPixmap.SP_MediaPause))
     tray = QSystemTrayIcon(icons[win.paused], app)
     tray.setToolTip("Clipboard (paused)" if win.paused else "Clipboard")
     menu = QMenu()
@@ -851,6 +969,17 @@ def selftest(app):
     copy(md)
     assert count() == 4 and top() == "Image 10x20" and not win.list.item(0).icon().isNull()
     assert win.preview.currentWidget() is win.preview_image, "image preview must show the picture"
+    # P12: two-line rows with title, snippet, time and position badge; drawn without errors at a fixed height
+    first = win.list.item(0)
+    assert (first.text(), first.data(SNIPPET)) == ("Image", "10x20 pixels"), "image row: title and size"
+    assert first.data(BADGE).endswith("1") and first.data(STAMP), "row shows Alt+1 and the time"
+    copy(text_md("line one\n  line   two\nthree"))
+    assert (win.list.item(0).text(), win.list.item(0).data(SNIPPET)) == ("line one", "line two three")
+    win.list.resize(500, 600)
+    assert not win.list.grab().isNull() and win.list.sizeHintForRow(0) == Row.HEIGHT
+    assert not app_icon(app).isNull() and app.styleSheet() == STYLE, "own icon and style sheet are set"
+    assert not QIcon(ICON_FILE).pixmap(32, 32).isNull(), "clipboard.svg must load (Qt SVG plugins)"
+    win.delete(win.list.item(0))
 
     win.restore(win.list.item(3))  # oldest entry: "world"
     app.processEvents()
@@ -1005,7 +1134,8 @@ def selftest(app):
     assert name_of() is None, "Enter on the untouched preview must not store a name"
     edit_name("  My \t name  ")
     assert name_of() == "My name" and pasted == before and win.isVisible(), "Enter must save, not paste"
-    assert win.list.item(0).text().endswith("My name") and win.list.item(0).font().bold()
+    assert win.list.item(0).text() == "My name" and win.list.item(0).data(SNIPPET) == "named content", \
+        "the name is the top line, the content stays visible below"
     assert not win.renaming() and win.list.viewport().findChild(QLineEdit) is None, "Enter must close the editor"
     edit_name("other", Qt.Key.Key_Escape, meanwhile=lambda: copy(text_md("copied while renaming")))
     assert name_of() == "My name" and win.isVisible(), "Esc must cancel the edit, not close the window"
@@ -1021,8 +1151,7 @@ def selftest(app):
     app.processEvents()
     assert name_of() == "x" * MAX_NAME
     edit_name("")
-    assert name_of() is None and win.list.item(0).text().endswith("named content"), "empty name shows the preview"
-    assert not win.list.item(0).font().bold()
+    assert name_of() is None and win.list.item(0).text() == "named content", "empty name shows the preview"
     win.restore(win.find(named_id))
     app.processEvents()
     assert cb.text() == "named content", "a name must never change what is pasted"
@@ -1112,6 +1241,7 @@ def main():
 
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Clipboard")
+    apply_look(app)
     if args.selftest:
         return selftest(app)
 

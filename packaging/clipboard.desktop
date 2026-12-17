@@ -3,6 +3,6 @@ Type=Application
 Name=Clipboard
 Comment=Clipboard history with a global hotkey
 Exec=clipboard
-Icon=edit-paste
+Icon=clipboard
 Terminal=false
 Categories=Utility;

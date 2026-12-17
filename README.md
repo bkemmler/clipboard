@@ -1,6 +1,6 @@
 # Clipboard
 
-Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.13.0
+Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.14.0
 (milestone 3, operation, plus packages; see `REQUIREMENTS.md`).
 
 ## Purpose
@@ -18,7 +18,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_0.13.0_all.deb
+sudo apt install ./clipboard_0.14.0_all.deb
 ```
 
 Then start **Clipboard** from the menu or run `clipboard`. Updates: install the
@@ -43,7 +43,8 @@ history and settings stay in your home folder).
 
 - Python 3.9 or newer
 - PyQt6, plus pynput on Linux and pyobjc on macOS
-  - Debian 13: `sudo apt install python3-pyqt6 python3-pynput libxcb-cursor0`
+  - Debian 13: `sudo apt install python3-pyqt6 python3-pynput libxcb-cursor0 qt6-svg-plugins`
+    (`qt6-svg-plugins` draws the icon `clipboard.svg`, keep it next to `clipboard.py`)
   - macOS (Homebrew Python refuses global pip installs, so use a virtual environment):
     `python3 -m venv ~/.venvs/clipboard && ~/.venvs/clipboard/bin/pip install PyQt6 pyobjc-framework-Quartz`,
     then start with `~/.venvs/clipboard/bin/python clipboard.py`
@@ -76,9 +77,12 @@ Python itself may need the Accessibility permission (not tested yet).
 ### Picker
 
 The left side lists the entries: pinned entries (bold, ★) first, then the
-history, newest first. Each line shows the time (or date) of capture, a type
-icon or thumbnail, and the start of the text, or the entry's name in bold if it
-was renamed. The right side previews the
+history, newest first. Each entry has two lines: on top in bold its name (if
+renamed) or the first line of the text, below in grey more of the text, the
+image size or the file paths. On the left is a thumbnail or a type icon, on the
+right the time (or date) of capture, ★ for pinned entries and the Alt+1 to
+Alt+9 shortcut. The window follows the system light or dark setting and accent
+colour. The right side previews the
 selected entry: full text, the image, the file paths, and the stored formats.
 
 | Key / action                          | Effect                                                     |
@@ -201,6 +205,10 @@ automatically. The database of the predecessor ClipHistory 0.1.0
 - macOS: the clipboard is polled twice a second, because macOS has no change
   notification for background apps.
 - Wayland sessions are not supported.
+- Linux dark mode: Qt learns the dark setting from the desktop portal or the
+  GTK theme. If the window stays light in a dark desktop, start the app with
+  the environment variable `QT_QPA_PLATFORMTHEME=gtk3` (package
+  `qt6-gtk-platformtheme`).
 
 ## Repository maintenance
 
@@ -213,13 +221,13 @@ attaches both to a new GitHub release. The tag must match `VERSION` in
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v0.13.0
-git push origin v0.13.0
+git tag v0.14.0
+git push origin v0.14.0
 ```
 
 Watch the run under **Actions** on GitHub. Both scripts also work locally and
 write to `dist/` (the macOS one needs `pip install PyQt6
-pyobjc-framework-Quartz pyinstaller`). The macOS app gets an ad-hoc signature
+pyobjc-framework-Quartz pyinstaller pillow`). The macOS app gets an ad-hoc signature
 only; signing with a Developer ID and notarizing needs an Apple developer
 account.
 
