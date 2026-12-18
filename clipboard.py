@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS).
 
-Version: 0.15.0
+Version: 0.16.0
 Changelog:
+  0.16.0 2026-12-18  Snippets (P13): "New snippet..." (tray, context menu, Ctrl/Cmd+N) stores typed plain
+                     text as a pinned entry with its own icon; "Edit snippet..." changes it. The same text
+                     as an existing entry turns that entry into the snippet (plain text only). New column
+                     "snippet".
   0.15.0 2026-12-18  Encrypted history (S6): content, names, labels, thumbnails and formats are stored
                      with AES-GCM, the duplicate check uses HMAC-SHA256; the key lives in the system
                      keyring (Secret Service, macOS Keychain). Older databases are encrypted once on
@@ -85,7 +89,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog
                              QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
                              QSystemTrayIcon, QVBoxLayout, QWidget)
 
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -197,7 +201,8 @@ def open_db(path, key):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS items(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, hash TEXT UNIQUE,
-            text TEXT, thumb BLOB, label TEXT, pinned INTEGER NOT NULL DEFAULT 0, name TEXT);
+            text TEXT, thumb BLOB, label TEXT, pinned INTEGER NOT NULL DEFAULT 0, name TEXT,
+            snippet INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS formats(
             item_id INTEGER REFERENCES items(id) ON DELETE CASCADE, mime TEXT, data BLOB);
         CREATE INDEX IF NOT EXISTS formats_item ON formats(item_id);
@@ -208,6 +213,8 @@ def open_db(path, key):
         db.execute("ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
     if "name" not in columns:  # database of 0.12.0 or older; NULL = no name, the label is shown
         db.execute("ALTER TABLE items ADD COLUMN name TEXT")
+    if "snippet" not in columns:  # database of 0.15.0 or older; 1 = typed in the snippet dialog (P13)
+        db.execute("ALTER TABLE items ADD COLUMN snippet INTEGER NOT NULL DEFAULT 0")
     check = db.execute("SELECT value FROM meta WHERE name='check'").fetchone()
     if check:
         try:
@@ -338,6 +345,46 @@ def load(db, item_id):
     return md
 
 
+def save_snippet(db, text, name, item_id=None, max_bytes=MAX_ENTRY_BYTES):
+    """P13: stores a typed plain-text snippet as a pinned entry and returns its id. item_id=None creates one (an
+    entry with the same text becomes the snippet); otherwise that snippet gets the new text. Either way the snippet
+    is plain text only: other formats (HTML, file list) and the thumbnail go. text=None with an item_id changes only
+    the name. Raises ValueError with a message for the dialog."""
+    name = " ".join(name.split())[:MAX_NAME] or None
+    if text is None:  # the dialog left the text untouched: keep it byte-exact, a re-read text may differ (nbsp, \r)
+        with db:
+            if not db.execute("UPDATE items SET name=enc(?) WHERE id=?", (name, item_id)).rowcount:
+                raise ValueError("The entry no longer exists.")
+        return item_id
+    if not text.strip():
+        raise ValueError("The text is empty.")
+    md = QMimeData()
+    md.setText(text)
+    digest = save(db, md, store=False).partition("|")[0]  # the same hash as a copy of this text
+    row = db.execute("SELECT id FROM items WHERE hash=mac(?)", (digest,)).fetchone()
+    if item_id is None:
+        if row is None:
+            save(db, md, max_bytes=max_bytes)
+            row = db.execute("SELECT id FROM items WHERE hash=mac(?)", (digest,)).fetchone()
+            if row is None:
+                raise ValueError(f"The text is larger than the size limit of {max_bytes // (1024 * 1024)} MB.")
+        with db:  # an empty name keeps the name the existing entry may have
+            db.execute("UPDATE items SET pinned=1, snippet=1, name=coalesce(enc(?), name), thumb=NULL WHERE id=?",
+                       (name, row[0]))
+            db.execute("DELETE FROM formats WHERE item_id=?", (row[0],))  # e.g. a file list would paste files
+        return row[0]
+    if row is not None and row[0] != item_id:
+        raise ValueError("This text already exists as another entry.")
+    if len(text.encode("utf-8", "surrogatepass")) > max_bytes:
+        raise ValueError(f"The text is larger than the size limit of {max_bytes // (1024 * 1024)} MB.")
+    with db:
+        if not db.execute("UPDATE items SET hash=mac(?), text=enc(?), label=enc(?), name=enc(?), thumb=NULL "
+                          "WHERE id=?", (digest, text, " ".join(text.split())[:200], name, item_id)).rowcount:
+            raise ValueError("The entry no longer exists.")  # unpinned and trimmed away while the dialog was open
+        db.execute("DELETE FROM formats WHERE item_id=?", (item_id,))  # e.g. HTML of the old text
+    return item_id
+
+
 class Row(QStyledItemDelegate):
     """P12: draws an entry as a two-line card; P11: edits only its name (the row text is never edited)."""
     HEIGHT, ICON, RIGHT = 52, 32, 84  # pixels: row height, thumbnail, right column (time, star, Alt+n)
@@ -417,7 +464,7 @@ class Window(QWidget):
         self.db_path, self.locked, self.notice, self.get_key = db_path, db is None, None, history_key
         if self.locked:
             self.unlock()
-        self.info = {}  # item id -> (pinned, files missing) of the rows shown
+        self.info = {}  # item id -> (pinned, files missing, snippet) of the rows shown
         # File existence, checked once per popup, not per keystroke.
         # shortcut: a hanging network mount still stalls the popup once, skip such paths if that happens
         self.exists = {}
@@ -463,6 +510,7 @@ class Window(QWidget):
         QShortcut(QKeySequence("Esc"), self).activated.connect(self.hide)
         QShortcut(QKeySequence("Ctrl+P"), self).activated.connect(lambda: self.toggle_pin(self.list.currentItem()))
         QShortcut(QKeySequence("F2"), self).activated.connect(lambda: self.start_rename(self.list.currentItem()))
+        QShortcut(QKeySequence("Ctrl+N"), self).activated.connect(lambda: self.edit_snippet(None))  # P13
         for n in range(1, 10):  # P5; Qt maps Ctrl to Cmd on macOS, Alt is Option there
             QShortcut(QKeySequence(f"Alt+{n}"), self).activated.connect(lambda n=n: self.paste(self.list.item(n - 1)))
         self.hotkey.connect(self.popup)
@@ -564,12 +612,12 @@ class Window(QWidget):
         # S6: content is decrypted in SQL functions; without a search term the filter is skipped (O6)
         rows = self.db.execute(  # O6: only the start of long texts, the row shows two lines
             "SELECT id, dect(name), dect(label), dec(thumb), ts, pinned, substr(dect(text), 1, 400), "
-            "(SELECT dec(data) FROM formats WHERE item_id=items.id AND mime='text/uri-list') "
+            "(SELECT dec(data) FROM formats WHERE item_id=items.id AND mime='text/uri-list'), snippet "
             "FROM items WHERE ?1 = '%%' OR coalesce(dect(text), dect(label)) LIKE ?1 ESCAPE '\\' "
             "OR dect(name) LIKE ?1 ESCAPE '\\' ORDER BY pinned DESC, ts DESC, id DESC", (f"%{pattern}%",))
         style, today = self.style(), time.strftime("%Y-%m-%d")
         alt = "⌥" if MAC else "Alt+"
-        for n, (item_id, name, label, thumb, ts, pinned, text, uris) in enumerate(rows):
+        for n, (item_id, name, label, thumb, ts, pinned, text, uris, typed) in enumerate(rows):  # typed: P13 snippet
             paths = local_paths(uris) if uris is not None else []
             missing = uris is not None and not all(map(self.file_exists, paths))
             day = time.strftime("%Y-%m-%d", time.localtime(ts))
@@ -591,12 +639,13 @@ class Window(QWidget):
             item.setData(ID, item_id)
             item.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
                             + (" - files no longer exist" if missing else ""))
-            if thumb:
+            if thumb and not typed:
                 pixmap = QPixmap()
                 pixmap.loadFromData(thumb)
                 item.setIcon(QIcon(pixmap))
-            else:  # P8: type icon
-                kind = (QStyle.StandardPixmap.SP_DirIcon if uris else QStyle.StandardPixmap.SP_FileIcon if text
+            else:  # P8: type icon, P13: own icon for snippets
+                kind = (QStyle.StandardPixmap.SP_FileDialogDetailedView if typed else
+                        QStyle.StandardPixmap.SP_DirIcon if uris else QStyle.StandardPixmap.SP_FileIcon if text
                         else QStyle.StandardPixmap.SP_DriveHDIcon)
                 item.setIcon(style.standardIcon(kind))
             if missing:  # H4
@@ -604,7 +653,7 @@ class Window(QWidget):
                 font.setStrikeOut(True)
                 item.setFont(font)
                 item.setForeground(QColor("gray"))
-            self.info[item_id] = (bool(pinned), missing)
+            self.info[item_id] = (bool(pinned), missing, bool(typed))
             self.list.addItem(item)
         ids = [self.list.item(i).data(ID) for i in range(self.list.count())]
         self.list.setCurrentRow(ids.index(select) if select in ids else min(row, self.list.count() - 1))
@@ -654,8 +703,12 @@ class Window(QWidget):
         actions = {menu.addAction("Paste"): self.paste,
                    menu.addAction("Paste as plain text"): lambda it: self.paste(it, plain=True),
                    menu.addAction("Unpin" if self.info[item_id][0] else "Pin"): self.toggle_pin,
-                   menu.addAction("Rename...\tF2"): self.start_rename,
-                   menu.addAction("Delete"): self.delete}
+                   menu.addAction("Rename...\tF2"): self.start_rename}
+        if self.info[item_id][2]:
+            actions[menu.addAction("Edit snippet...")] = self.edit_snippet
+        actions[menu.addAction("New snippet...\t" + QKeySequence("Ctrl+N").toString(
+            QKeySequence.SequenceFormat.NativeText))] = lambda it: self.edit_snippet(None)
+        actions[menu.addAction("Delete")] = self.delete
         chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
         item = self.find(item_id)  # the old row object may be gone: the list is rebuilt on clipboard changes
         if chosen in actions and item is not None:
@@ -667,6 +720,19 @@ class Window(QWidget):
         with self.db:
             self.db.execute("UPDATE items SET pinned=1-pinned WHERE id=?", (item.data(ID),))
         self.refresh(select=item.data(ID))
+
+    def edit_snippet(self, item):
+        """P13: dialog for a new snippet (item None) or for editing the snippet `item`."""
+        if self.locked:  # the keyring may be open by now, as in popup()
+            self.unlock()
+        if self.locked:  # it would only land in the stand-in list and be lost
+            QMessageBox.warning(self, "Clipboard", self.notice)
+            return
+        item_id = item.data(ID) if item is not None else None
+        saved = snippet_dialog(self, item_id)
+        if saved is not None:
+            log.info("Snippet %d %s", saved, "created" if item_id is None else "edited")  # O4: never the text
+            self.refresh(select=saved)
 
     def start_rename(self, item):
         """Opens the name editor in the row (Enter saves, Esc cancels). See NameEditor and rename()."""
@@ -900,6 +966,51 @@ def set_autostart(on, path=None, db=None):
     log.info("Autostart on: %s", path)
 
 
+def snippet_dialog(win, item_id=None):
+    """P13: name and text of a new snippet (item_id None) or of an existing one. Returns the saved id or None.
+    A refused text (empty, too large, already another entry) shows the reason and keeps the dialog open."""
+    dialog = QDialog(win)
+    dialog.setWindowTitle("New snippet" if item_id is None else "Edit snippet")
+    dialog.resize(480, 320)
+    form = QFormLayout(dialog)
+    name, text = QLineEdit(maxLength=MAX_NAME), QPlainTextEdit()
+    if item_id is not None:
+        row = win.db.execute("SELECT dect(name), dect(text) FROM items WHERE id=?", (item_id,)).fetchone()
+        if row is None:  # deleted meanwhile
+            return None
+        name.setText(row[0] or "")
+        text.setPlainText(row[1] or "")
+    shown = text.toPlainText()  # may differ from the stored text (nbsp, \r\n); a name-only edit keeps the original
+    error =QLabel(wordWrap=True, objectName="error")
+    error.hide()
+    form.addRow("Name", name)
+    form.addRow("Text", text)
+    form.addRow(error)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+    form.addRow(buttons)
+    saved = []
+
+    def save_and_close():
+        try:
+            untouched = item_id is not None and text.toPlainText() == shown  # not isModified(): undo counts too
+            saved.append(save_snippet(win.db, None if untouched else text.toPlainText(), name.text(), item_id,
+                                      win.max_bytes))
+        except ValueError as e:
+            error.setText(str(e))
+            error.show()
+            return
+        dialog.accept()
+    buttons.accepted.connect(save_and_close)
+    buttons.rejected.connect(dialog.reject)  # Esc too
+    for keys in ("Ctrl+Return", "Ctrl+Enter"):  # Cmd on macOS
+        QShortcut(QKeySequence(keys), dialog).activated.connect(save_and_close)
+    text.setFocus()
+    if ns_app():
+        ns_app().activateIgnoringOtherApps_(True)  # opened from the tray, a background app's dialog stays behind
+    dialog.exec()
+    return saved[0] if saved else None
+
+
 def settings_dialog(win):
     """O1: history size, size limit, hotkey and autostart. Values apply at once and are kept in settings.ini."""
     dialog = QDialog(win)
@@ -995,6 +1106,7 @@ def setup_tray(app, win):
     tray.setToolTip("Clipboard (paused)" if win.paused else "Clipboard")
     menu = QMenu()
     menu.addAction("Show", win.show_front)
+    menu.addAction("New snippet...", lambda: win.edit_snippet(None))
     pause = menu.addAction("Pause recording")
     pause.setCheckable(True)
     pause.setChecked(win.paused)
@@ -1186,10 +1298,10 @@ def selftest(app):
     path = os.path.join(tmp.name, "file.txt")
     open(path, "w").close()
     copy(text_md(path, **{"text/uri-list": QUrl.fromLocalFile(path).toEncoded().data() + b"\r\n"}))
-    assert win.info[win.list.item(0).data(ID)] == (False, False) and path in win.preview_text.toPlainText()
+    assert win.info[win.list.item(0).data(ID)] == (False, False, False) and path in win.preview_text.toPlainText()
     os.remove(path)
     win.popup()
-    assert win.info[win.list.item(0).data(ID)] == (False, True), "the picker must mark a file deleted since"
+    assert win.info[win.list.item(0).data(ID)] == (False, True, False), "the picker must mark a file deleted since"
     before = list(pasted)
     win.paste(win.list.item(0))
     QTest.qWait(PASTE_DELAY_MS + 50)
@@ -1297,7 +1409,7 @@ def selftest(app):
         old.execute("INSERT INTO formats VALUES(1, 'text/html', ?)", (b"<b>format marker</b>",))
     old.close()
     db2 = open_db(old_path, secret)
-    assert db2.execute("SELECT dect(label), pinned, name FROM items").fetchall() == [("old", 0, None)]
+    assert db2.execute("SELECT dect(label), pinned, name, snippet FROM items").fetchall() == [("old", 0, None, 0)]
     assert db2.execute("SELECT dect(text), dec(data) FROM items, formats").fetchone() == (marker,
                                                                                           b"<b>format marker</b>")
     save(db2, text_md(marker))
@@ -1370,6 +1482,84 @@ def selftest(app):
     settings_dialog(win)
     assert win.max_items == 150 and win.max_bytes == 5 * 1024 * 1024
     assert QSettings(settings_path, QSettings.Format.IniFormat).value("max_entry_mb", type=int) == 5
+
+    # P13: snippets typed in the dialog (Ctrl+N, Ctrl+Enter saves) become pinned entries with their own icon
+    seen = []
+
+    def fill(text, name="", finish=True):
+        dialog = app.activeModalWidget()
+        seen.append(dialog.windowTitle())
+        dialog.findChild(QLineEdit).setText(name)
+        editor = dialog.findChild(QPlainTextEdit)
+        editor.setPlainText(text)
+        QTest.keyClick(editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        if not finish:  # refused: the reason shows and the dialog stays open
+            seen.append(dialog.isVisible() and dialog.findChild(QLabel, "error").text())
+            dialog.reject()
+    win.popup()
+    assert QTest.qWaitForWindowActive(win, 1000)  # the second test window above had the focus
+    QTimer.singleShot(100, lambda: fill("Best regards\nMe", "Signature"))
+    key(Qt.Key.Key_N, Qt.KeyboardModifier.ControlModifier)
+    app.processEvents()
+    assert seen == ["New snippet"], "Ctrl+N opens the snippet dialog"
+    sig = db.execute("SELECT id FROM items WHERE dect(text)=?", ("Best regards\nMe",)).fetchone()
+    assert sig, "Ctrl+Enter saves the snippet"
+    sig = sig[0]
+    assert db.execute("SELECT pinned, snippet, dect(name) FROM items WHERE id=?", (sig,)).fetchone() == (
+        1, 1, "Signature")
+    assert win.list.item(0).text() == "Signature" and win.info[sig] == (True, False, True)
+    assert win.list.currentItem().data(ID) == sig, "the new snippet is selected"
+    win.paste(win.list.item(0))
+    app.processEvents()
+    assert cb.text() == "Best regards\nMe", "a snippet pastes its text"
+    seen.clear()
+    QTimer.singleShot(100, lambda: fill("   ", finish=False))
+    assert snippet_dialog(win) is None and seen == ["New snippet", "The text is empty."], "empty text is refused"
+    # the same text as an existing entry makes that entry the snippet; editing drops its other formats
+    copy(text_md("shared text", **{"text/html": b"<i>shared text</i>"}))
+    shared = db.execute("SELECT id FROM items WHERE dect(text)='shared text'").fetchone()[0]
+    entries = count()
+    assert save_snippet(db, "shared text", "") == shared and count() == entries, "no duplicate"
+    assert db.execute("SELECT pinned, snippet FROM items WHERE id=?", (shared,)).fetchone() == (1, 1)
+    assert save_snippet(db, "shared text", " Shared  ", shared) == shared, "unchanged text may be saved again"
+    save_snippet(db, "edited text", "Shared", shared)
+    md = load(db, shared)
+    assert md.text() == "edited text" and not md.hasHtml(), "edited snippet is plain text"
+    try:
+        save_snippet(db, "Best regards\nMe", "", shared)
+        raise AssertionError("editing into the text of another entry must be refused")
+    except ValueError:
+        pass
+    seen.clear()
+    QTimer.singleShot(100, lambda: fill("edited again", "Shared"))
+    win.edit_snippet(win.find(shared))
+    assert seen == ["Edit snippet"] and load(db, shared).text() == "edited again"
+    copy(text_md("edited again"))
+    assert count() == entries, "copying the snippet text again finds the snippet (keyed hash updated)"
+    # review fixes: a name-only edit keeps a text the editor would alter; an entry with a file list pastes text
+    copy(text_md("a\u00a0b\r\nc", **{"text/html": b"<b>a</b>"}))
+    nbsp = db.execute("SELECT id FROM items WHERE dect(text)=?", ("a\u00a0b\r\nc",)).fetchone()[0]
+    assert save_snippet(db, "a\u00a0b\r\nc", "") == nbsp and load(db, nbsp).formats() == ["text/plain"]
+    seen.clear()
+    QTimer.singleShot(100, lambda: (app.activeModalWidget().findChild(QLineEdit).setText("Odd"),
+                                    QTest.keyClick(app.activeModalWidget().findChild(QPlainTextEdit), Qt.Key.Key_Return,
+                                                   Qt.KeyboardModifier.ControlModifier)))
+    assert snippet_dialog(win, nbsp) == nbsp
+    assert db.execute("SELECT dect(text), dect(name) FROM items WHERE id=?", (nbsp,)).fetchone() == (
+        "a\u00a0b\r\nc", "Odd"), "name-only edit keeps the text byte-exact"
+    copy(text_md("/tmp/file.txt", **{"text/uri-list": b"file:///tmp/file.txt\r\n"}))
+    path = db.execute("SELECT id FROM items WHERE dect(text)='/tmp/file.txt'").fetchone()[0]
+    assert save_snippet(db, "/tmp/file.txt", "") == path and not load(db, path).hasUrls(), "snippet pastes text"
+    for gone in ((None, ""), ("new", "")):
+        try:
+            save_snippet(db, gone[0], gone[1], 999999)
+            raise AssertionError("a vanished entry must be reported")
+        except ValueError:
+            pass
+    entries = count()
+    win.clear_history()
+    assert count("snippet=1") == 4, "clear history keeps snippets"
+    win.hide()
 
     # O2: autostart entry is created with this script and removed again (temp path, real login items untouched)
     entry = os.path.join(tmp.name, "autostart", "clipboard.plist" if MAC else "clipboard.desktop")

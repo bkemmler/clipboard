@@ -1,7 +1,8 @@
 # Clipboard - Requirements Specification
 
-Version 1.4, 2026-12-18. Status: agreed. Implementation status as of
-Clipboard 0.15.0. New in 1.4: encrypted history (S6, was wish W4).
+Version 1.5, 2026-12-18. Status: agreed. Implementation status as of
+Clipboard 0.16.0. New in 1.5: snippets (P13, was wish W5), new wish W8.
+New in 1.4: encrypted history (S6, was wish W4).
 New in 1.3: renaming entries (P11) and a modern look (P12).
 
 ## 1. Purpose
@@ -87,6 +88,7 @@ line; accepted by the author.
 | P10 | The history window remains reachable from the tray icon (menu bar icon on macOS). On macOS the application runs without a Dock icon where possible; a Dock icon is acceptable in version 1. | Open the window from the tray on both platforms. | ✅ ⬜ |
 | P11 | An entry can be renamed with F2 or the context menu, inline in its line: Enter saves, Esc cancels. The name has at most 100 characters on one line, surrounding blanks are removed; an empty name restores the automatic text. The name replaces the start of the text in the list (bold); the preview still shows the content. Pasting always uses the content. The search finds name and content. Copying the same content again keeps the name. A name does not protect from removal (pinning does). Databases of older versions are upgraded. | Rename an entry, paste it (the content arrives), search for the name, copy the content again (the name stays), clear the name (the text returns), restart (the name stays). | 🟡 ⬜ |
 | P12 | Modern look (since 0.14.0): follows the system light/dark setting and accent colour; rounded, clean styling; two-line rows (bold name or first line, grey snippet or image size or path below, thumbnail or type icon left, time, ★ and Alt+1 to 9 right), 8 to 10 rows visible; own application icon for tray, Debian menu and macOS app. The window frame stays. | Visual check in light and dark mode on both platforms; O6 still met; keyboard operation and pasting unchanged. | 🟡 ⬜ |
+| P13 | Snippets: "New snippet..." (tray menu, context menu, Ctrl+N or Cmd+N in the picker) opens a dialog with an optional name (rules of P11) and a required plain text, several lines allowed; Save or Ctrl/Cmd+Enter stores, Esc cancels, an empty text is refused with a message. A snippet is a pinned entry, shown with a bold name and its own icon, found by the search and pasted like any entry. The same text as an existing entry turns that entry into the snippet (no duplicate; an empty name keeps its name). A snippet holds plain text only; other formats of such an entry are dropped. "Edit snippet..." (context menu, snippets only) changes name and text; a text another entry already has is refused; changing only the name keeps the text unchanged. Unpin, delete and clear history work as for other entries. | Create a snippet, restart, find it with the search and paste it with Enter; edit it, the new text is pasted; create one with the text of an existing entry, no duplicate appears. | 🟡 ⬜ |
 
 Note P1: the hotkey is configurable on Linux; on macOS it is fixed to
 Cmd+Shift+V in version 0.11.0.
@@ -97,6 +99,12 @@ checked as offscreen screenshots, O6 measured offscreen at 0.04 to 0.06 s with
 500 entries. Not yet seen on the X11 desktop or on macOS.
 Not part of P11 and P12: editing the content (W6), a frameless window, a
 compact view, pinning named entries automatically.
+Note P13: covered by the self-test (dialog, Ctrl+N, no duplicate, edit,
+refusals, clear history); not yet tried on the desktop or on macOS. Accepted
+limit: text pasted into the dialog that the editor alters (non-breaking
+spaces, \r\n) creates a second entry instead of converting the copied one. Not part
+of P13: abbreviations that expand while typing, placeholders, formatted text
+or images in snippets, import and export (W8), editing copied entries (W6).
 
 ### 4.4 Protection of sensitive content
 
@@ -151,9 +159,10 @@ not tested on a Mac yet).
 | W2  | 🟡 Packaged macOS application (`.app`), so that the Accessibility permission belongs to the application itself. |
 | W3  | Exclude selected applications from recording. |
 | W4  | Moved to S6 in 1.4. |
-| W5  | Fixed text snippets. |
+| W5  | Moved to P13 in 1.5. |
 | W6  | Edit an entry before pasting. |
 | W7  | Detect terminals on Linux and send Ctrl+Shift+V automatically. |
+| W8  | Import and export of snippets (e.g. a text or JSON file). |
 
 ## 6. Known limits accepted for version 1
 

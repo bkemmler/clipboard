@@ -1,7 +1,7 @@
 # Clipboard
 
-Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.15.0
-(milestone 3, operation, plus packages and encrypted history; see `REQUIREMENTS.md`).
+Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.16.0
+(milestone 3, operation, plus packages, encrypted history and snippets; see `REQUIREMENTS.md`).
 
 ## Purpose
 
@@ -18,7 +18,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_0.15.0_all.deb
+sudo apt install ./clipboard_0.16.0_all.deb
 ```
 
 Then start **Clipboard** from the menu or run `clipboard`. Updates: install the
@@ -96,9 +96,10 @@ selected entry: full text, the image, the file paths, and the stored formats.
 | Shift+Enter                           | Pastes the entry as plain text (without formatting).       |
 | Alt+1 ... Alt+9 (Option on macOS)     | Pastes the entry at that position.                         |
 | Ctrl+P (Cmd+P on macOS)               | Pins or unpins the entry.                                  |
+| Ctrl+N (Cmd+N on macOS)               | New snippet (see Snippets).                                |
 | F2                                    | Renames the entry in its line: Enter saves, Esc cancels. Up to 100 characters, one line. An empty name shows the start of the content again. |
 | Delete                                | Deletes the entry. In the search field only when the cursor is at the end of the text. |
-| Right click                           | Menu: Paste, Paste as plain text, Pin/Unpin, Rename, Delete. |
+| Right click                           | Menu: Paste, Paste as plain text, Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete. |
 | Esc, click outside                    | Hides the picker.                                          |
 
 Pasting sends Ctrl+V (Linux) or Cmd+V (macOS). Linux terminals need
@@ -110,6 +111,32 @@ A name only changes how the entry is shown; pasting always uses the copied
 content. Leaving the name field (arrow keys, Tab, a click elsewhere) also saves
 the name; only Esc discards it. Copying the same content again keeps the name. A name does not protect
 the entry from being removed when the history is full; pin it for that.
+
+### Snippets
+
+A snippet is text you type once and paste often (signature, address, standard
+reply). **New snippet...** (tray menu, context menu or Ctrl+N / Cmd+N in the
+picker) opens a dialog with an optional name (up to 100 characters) and the
+text (plain text, several lines allowed). **Save** or Ctrl+Enter (Cmd+Enter)
+stores it, Esc cancels. An empty text is refused with a message.
+
+- The snippet is a pinned entry with its own icon: it stays on top, is found by
+  name and text, and is pasted like any entry (Enter, Alt+1 to 9).
+- If an entry with exactly the same text exists, that entry becomes the
+  snippet (no duplicate); an empty name keeps the name it had. A snippet is
+  plain text only, so other formats of that entry (HTML, image, file list)
+  are dropped.
+- **Edit snippet...** in the context menu changes name and text. A text that
+  another entry already has is refused. Changing only the name keeps the text
+  exactly as stored.
+- Text pasted into the dialog may differ invisibly from the copied original
+  (non-breaking spaces, Windows line ends); it then becomes a second entry
+  instead of turning the copied one into the snippet.
+- Unpinning (Ctrl+P) turns it into a normal entry that can drop out of a full
+  history; it stays editable. Delete removes it without asking; Clear history
+  keeps it, as it is pinned.
+- Not supported: abbreviations that expand while typing, placeholders such as
+  a date, formatted text or images in a snippet, import and export.
 
 ### Settings dialog
 
@@ -125,6 +152,7 @@ the entry from being removed when the history is full; pin it for that.
 | Item             | Effect                                                                   |
 |------------------|--------------------------------------------------------------------------|
 | Show             | Opens the window.                                                        |
+| New snippet...   | Opens the snippet dialog (see Snippets).                                 |
 | Pause recording  | Stops recording until switched off again, also across restarts. The tray icon shows a pause symbol. |
 | Clear history    | After one confirmation, removes all entries except the pinned ones.      |
 | Settings...      | Opens the settings dialog (see below).                                   |
@@ -250,8 +278,8 @@ attaches both to a new GitHub release. The tag must match `VERSION` in
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v0.15.0
-git push origin v0.15.0
+git tag v0.16.0
+git push origin v0.16.0
 ```
 
 Watch the run under **Actions** on GitHub. Both scripts also work locally and
