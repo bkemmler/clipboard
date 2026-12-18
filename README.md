@@ -1,7 +1,7 @@
 # Clipboard
 
-Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.14.0
-(milestone 3, operation, plus packages; see `REQUIREMENTS.md`).
+Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.15.0
+(milestone 3, operation, plus packages and encrypted history; see `REQUIREMENTS.md`).
 
 ## Purpose
 
@@ -18,7 +18,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_0.14.0_all.deb
+sudo apt install ./clipboard_0.15.0_all.deb
 ```
 
 Then start **Clipboard** from the menu or run `clipboard`. Updates: install the
@@ -37,16 +37,18 @@ history and settings stay in your home folder).
    Settings > Privacy & Security, then quit Clipboard from the tray and start
    it again.
 4. After each update macOS treats the app as new: remove Clipboard from both
-   lists with the minus button and allow it again.
+   lists with the minus button and allow it again. At the first start after an
+   update macOS also asks whether Clipboard may use its key in the Keychain:
+   enter your login password and click **Always Allow** (see Encryption).
 
 ## Requirements (running from source)
 
 - Python 3.9 or newer
-- PyQt6, plus pynput on Linux and pyobjc on macOS
-  - Debian 13: `sudo apt install python3-pyqt6 python3-pynput libxcb-cursor0 qt6-svg-plugins`
+- PyQt6, cryptography and keyring, plus pynput on Linux and pyobjc on macOS
+  - Debian 13: `sudo apt install python3-pyqt6 python3-pynput python3-cryptography python3-keyring libxcb-cursor0 qt6-svg-plugins`
     (`qt6-svg-plugins` draws the icon `clipboard.svg`, keep it next to `clipboard.py`)
   - macOS (Homebrew Python refuses global pip installs, so use a virtual environment):
-    `python3 -m venv ~/.venvs/clipboard && ~/.venvs/clipboard/bin/pip install PyQt6 pyobjc-framework-Quartz`,
+    `python3 -m venv ~/.venvs/clipboard && ~/.venvs/clipboard/bin/pip install PyQt6 pyobjc-framework-Quartz cryptography keyring`,
     then start with `~/.venvs/clipboard/bin/python clipboard.py`
 - macOS: allow **Accessibility** and **Input Monitoring** in System Settings >
   Privacy & Security for the program that starts Python (Terminal, iTerm, ...),
@@ -142,6 +144,7 @@ the entry from being removed when the history is full; pin it for that.
 | `history.db`    | `~/.local/share/Clipboard/`    | `~/Library/Application Support/Clipboard/` |
 | `clipboard.log` | same folder                    | same folder                                |
 | `settings.ini`  | same folder                    | same folder                                |
+| `history.db.unreadable-<date>` | same folder, only after a key loss (see Encryption) | same folder |
 
 The log records start, stop, settings changes, errors and skipped content (size
 only, never the content). It rotates at 1 MB and keeps three old files
@@ -159,12 +162,38 @@ only, never the content). It rotates at 1 MB and keeps three old files
 Values outside the range are clamped; a value that is not a number falls back
 to the default (log warning). Edit the file only with the app stopped.
 
-The database is SQLite and unencrypted. It contains everything that was copied.
 At every start the folder is set to access for the current user only (700) and
 the database file to 600, also with `--db`. Deleted entries are overwritten in
 the file (SQLite `secure_delete`). Databases of older versions are upgraded
 automatically. The database of the predecessor ClipHistory 0.1.0
 (`.../ClipHistory/`) is not taken over.
+
+### Encryption
+
+The database is SQLite. The copied content (text, names, preview lines,
+thumbnails and all stored formats) is encrypted with AES-256-GCM; a copied file
+or backup of `history.db` is useless without your login. Not encrypted: the
+number of entries, capture times, pinned flags and format types (MIME). It does
+not protect against programs running as your user, which can read the
+clipboard anyway.
+
+- The key is random and created at the first start. It is kept in the system
+  keyring under the service **Clipboard**: the Secret Service (GNOME Keyring,
+  KWallet) on Linux, the login Keychain on macOS. There is no extra password.
+- An unencrypted database of an older version is encrypted once at the first
+  start (log line `History encrypted: N entries`) and then compacted.
+- No keyring available (none installed, it stays locked, or the key of an
+  existing encrypted history is not in it, e.g. after switching the default
+  keyring collection; then no new key is made): the app runs but
+  records nothing, shows a tray message and a hint in the window and writes the
+  reason to the log. It tries again each time the picker opens.
+- A key that does not fit the history: the old file is renamed to
+  `history.db.unreadable-<date>` and a new empty history starts; the app tells
+  you once. Delete the renamed file when you no longer need it; it cannot be
+  read without the old key.
+- macOS: after each update the Keychain asks once whether Clipboard may use the
+  key; click **Always Allow**.
+- Moving the history to another computer or user does not work without the key.
 
 ## Behaviour and limits
 
@@ -221,13 +250,13 @@ attaches both to a new GitHub release. The tag must match `VERSION` in
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v0.14.0
-git push origin v0.14.0
+git tag v0.15.0
+git push origin v0.15.0
 ```
 
 Watch the run under **Actions** on GitHub. Both scripts also work locally and
 write to `dist/` (the macOS one needs `pip install PyQt6
-pyobjc-framework-Quartz pyinstaller pillow`). The macOS app gets an ad-hoc signature
+pyobjc-framework-Quartz cryptography keyring pyinstaller pillow`). The macOS app gets an ad-hoc signature
 only; signing with a Developer ID and notarizing needs an Apple developer
 account.
 

@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Debian packages
-        run: apt-get update && apt-get install -y --no-install-recommends python3-pyqt6 python3-pynput libxcb-cursor0 qt6-svg-plugins
+        run: apt-get update && apt-get install -y --no-install-recommends python3-pyqt6 python3-pynput python3-cryptography python3-keyring libxcb-cursor0 qt6-svg-plugins
       - name: Tag matches VERSION
         run: grep -qx "VERSION = \"${GITHUB_REF_NAME#v}\"" clipboard.py
       - name: Self-test
@@ -40,7 +40,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install Python packages
-        run: python3 -m pip install PyQt6 pyobjc-framework-Quartz pyinstaller pillow
+        run: python3 -m pip install PyQt6 pyobjc-framework-Quartz cryptography keyring pyinstaller pillow
       - name: Tag matches VERSION
         run: grep -qx "VERSION = \"${GITHUB_REF_NAME#v}\"" clipboard.py
       - name: Self-test

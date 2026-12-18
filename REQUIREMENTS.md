@@ -1,7 +1,8 @@
 # Clipboard - Requirements Specification
 
-Version 1.3, 2026-12-18. Status: agreed. Implementation status as of
-Clipboard 0.14.0. New in 1.3: renaming entries (P11) and a modern look (P12).
+Version 1.4, 2026-12-18. Status: agreed. Implementation status as of
+Clipboard 0.15.0. New in 1.4: encrypted history (S6, was wish W4).
+New in 1.3: renaming entries (P11) and a modern look (P12).
 
 ## 1. Purpose
 
@@ -17,7 +18,7 @@ any earlier entry with a few keystrokes.
 | Language    | Application UI and all documents in English. |
 | Must        | Debian 13 with X11 (Cinnamon); macOS 13 or newer on Apple Silicon. |
 | Wish        | Windows 11 as a portable application. |
-| Out of scope | Linux on Wayland; synchronisation between machines; database encryption. |
+| Out of scope | Linux on Wayland; synchronisation between machines. |
 | Technology  | Python 3, PyQt6, SQLite, plus one helper library for the global hotkey and simulated paste (chosen in milestone 1). |
 | Later option | Rewrite in Rust if Windows portable or distribution becomes mandatory. The SQLite database stays readable. |
 | Predecessor | Prototype `cliphistory.py` 0.1.0. Its database is not migrated. |
@@ -105,7 +106,8 @@ compact view, pinning named entries automatically.
 | S2  | A pause switch in the tray menu stops recording. The tray icon shows the paused state. The pause lasts until resumed manually, including across restarts. | Pause, copy text, restart; nothing was recorded and the application is still paused. | ✅ ⬜ |
 | S3  | "Clear history" in the tray menu asks for confirmation once and removes all unpinned entries. | Clear; only pinned entries remain. | ✅ ⬜ |
 | S4  | Deleted data is physically removed from the database file, not only hidden. | Copy a unique marker string, delete the entry, search the database file for the string; it is not found. | ✅ ⬜ |
-| S5  | The data folder is readable by the owning user only. The database is not encrypted. | Folder permissions are `700` on Linux and macOS. | ✅ ⬜ |
+| S5  | The data folder is readable by the owning user only. | Folder permissions are `700` on Linux and macOS. | ✅ ⬜ |
+| S6  | The copied content in the database (text, names, previews, thumbnails, all formats) is encrypted (AES-256-GCM). The random key lives in the system keyring (Secret Service, macOS Keychain), no extra password. Older databases are encrypted once at start. Without a keyring nothing is recorded and the user is told; with a wrong key the old file is moved aside and a new history starts. Not encrypted: count, times, pinned flag, MIME types. | Copy a unique marker string, search the database file for it; it is not found. Restart; the history is readable. | 🟡 ⬜ |
 
 ### 4.5 Operation
 
@@ -129,6 +131,10 @@ Notes on 🟡 (Debian):
   `.deb` is built locally, the first run on GitHub is not checked yet.
 - O6: measured without a display (review of milestone 3): 0.05 to 0.10 s with
   500 entries. Not measured on the X11 desktop.
+- S6: the self-test covers encryption, migration of an old database, the
+  marker check on the file, wrong key and missing keyring, with a test key.
+  Not yet run against the real Secret Service on the desktop. O6 with
+  encryption, offscreen: 0.06 to 0.08 s with 500 entries.
 - O7: measured without a display: 0.004 % CPU over 30 s idle. Not observed in
   the system monitor.
 - macOS O7 is at risk: polling may re-encode an image on every poll
@@ -144,7 +150,7 @@ not tested on a Mac yet).
 | W1  | Windows 11 portable build: one folder, data stored next to the executable. |
 | W2  | 🟡 Packaged macOS application (`.app`), so that the Accessibility permission belongs to the application itself. |
 | W3  | Exclude selected applications from recording. |
-| W4  | Encrypt the database. |
+| W4  | Moved to S6 in 1.4. |
 | W5  | Fixed text snippets. |
 | W6  | Edit an entry before pasting. |
 | W7  | Detect terminals on Linux and send Ctrl+Shift+V automatically. |

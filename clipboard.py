@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS).
 
-Version: 0.14.0
+Version: 0.15.0
 Changelog:
+  0.15.0 2026-12-18  Encrypted history (S6): content, names, labels, thumbnails and formats are stored
+                     with AES-GCM, the duplicate check uses HMAC-SHA256; the key lives in the system
+                     keyring (Secret Service, macOS Keychain). Older databases are encrypted once on
+                     start. Without the keyring nothing is recorded until it is available; a database
+                     the key does not fit is moved aside and a new history is started.
   0.14.0 2026-12-18  Modern look: two-line rows (bold name or first line, grey snippet, image size or
                      file paths; thumbnail or type icon; time, star and Alt+1..9 on the right),
                      rounded style, follows the system light/dark setting and accent colour, own
@@ -52,10 +57,11 @@ Changelog:
 Usage:
   python3 clipboard.py [--db PATH] [--selftest]
 
-Requires: Python 3.9+, PyQt6, pynput (Linux) or pyobjc (macOS). See README.md.
+Requires: Python 3.9+, PyQt6, cryptography, keyring, pynput (Linux) or pyobjc (macOS). See README.md.
 """
 import argparse
 import hashlib
+import hmac
 import logging
 import logging.handlers
 import os
@@ -66,6 +72,9 @@ import tempfile
 import threading
 import time
 
+import keyring
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QRect, QSettings, QSize, QStandardPaths,
                           Qt, QTimer, QUrl, pyqtSignal)
 from PyQt6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPalette, QPixmap,
@@ -76,7 +85,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog
                              QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
                              QSystemTrayIcon, QVBoxLayout, QWidget)
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -121,8 +130,68 @@ def ns_app():
         return None
 
 
-def open_db(path):
+class WrongKey(Exception):
+    """The history was encrypted with another key (keyring reset, database copied from another machine)."""
+
+
+def is_encrypted(path):
+    """True if `path` holds a history of 0.15.0 or newer (it has the key check row)."""
+    if not os.path.exists(path):
+        return False
     db = sqlite3.connect(path)
+    try:
+        return db.execute("SELECT 1 FROM meta WHERE name='check'").fetchone() is not None
+    except sqlite3.Error:  # no meta table: older or damaged database
+        return False
+    finally:
+        db.close()
+
+
+def history_key(create):
+    """S6: the 64-byte history key (32 AES-GCM + 32 HMAC) from the system keyring. Created only if `create`:
+    when an encrypted history exists, a missing key means another keyring or collection answered, and a new key
+    would make the app move the good history aside."""
+    backend = keyring.get_keyring()
+    if backend.priority < 1:  # "fail" when there is none, keyrings.alt would keep the key as a plain file
+        raise RuntimeError(f"no secure system keyring available ({type(backend).__module__})")
+    stored = keyring.get_password("Clipboard", "history key")
+    if stored is None:
+        if not create:
+            raise RuntimeError("the key of the encrypted history is missing from the system keyring")
+        stored = os.urandom(64).hex()
+        keyring.set_password("Clipboard", "history key", stored)
+    return bytes.fromhex(stored)
+
+
+def open_db(path, key):
+    """Opens the history. S6: SQL functions enc() (text or bytes -> blob), dec() (-> bytes), dect() (-> text) and
+    mac() (keyed duplicate hash) en- and decrypt with `key`; a database of 0.14.0 or older is encrypted once.
+    Raises WrongKey if the database was encrypted with another key."""
+    aes, mac_key = AESGCM(key[:32]), key[32:]
+
+    def enc(value):
+        if value is None:
+            return None
+        nonce = os.urandom(12)
+        return nonce + aes.encrypt(nonce, value.encode() if isinstance(value, str) else bytes(value), None)
+
+    def dec(value):
+        return None if value is None else aes.decrypt(value[:12], value[12:], None)
+
+    def sql_dec(value):
+        try:
+            return dec(value)
+        except (InvalidTag, TypeError):  # e.g. a plain row written by 0.14.0 after a downgrade: show it empty
+            log.warning("An entry could not be decrypted and is shown empty")
+            return None
+
+    db = sqlite3.connect(path)
+    db.create_function("enc", 1, enc)
+    db.create_function("dec", 1, sql_dec, deterministic=True)
+    db.create_function("dect", 1, lambda value: None if (data := sql_dec(value)) is None else
+                       data.decode(errors="replace"), deterministic=True)
+    db.create_function("mac", 1, lambda value: None if value is None else
+                       hmac.new(mac_key, value.encode(), "sha256").hexdigest(), deterministic=True)
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA secure_delete=ON")  # S4: deleted entries are overwritten in the file, not just unlinked
     db.executescript("""
@@ -132,12 +201,30 @@ def open_db(path):
         CREATE TABLE IF NOT EXISTS formats(
             item_id INTEGER REFERENCES items(id) ON DELETE CASCADE, mime TEXT, data BLOB);
         CREATE INDEX IF NOT EXISTS formats_item ON formats(item_id);
+        CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value BLOB);
     """)
     columns = [row[1] for row in db.execute("PRAGMA table_info(items)")]
     if "pinned" not in columns:  # database of 0.7.0 or older
         db.execute("ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
     if "name" not in columns:  # database of 0.12.0 or older; NULL = no name, the label is shown
         db.execute("ALTER TABLE items ADD COLUMN name TEXT")
+    check = db.execute("SELECT value FROM meta WHERE name='check'").fetchone()
+    if check:
+        try:
+            dec(check[0])
+        except InvalidTag:
+            db.close()
+            raise WrongKey(path) from None
+        return db
+    # New database, or one of 0.14.0 or older: encrypt all content in one transaction (a crash keeps it plain)
+    with db:
+        plain = db.execute("UPDATE items SET hash=mac(hash), text=enc(text), thumb=enc(thumb), label=enc(label), "
+                           "name=enc(name)").rowcount
+        db.execute("UPDATE formats SET data=enc(data)")
+        db.execute("INSERT INTO meta VALUES('check', enc('clipboard'))")
+    if plain:
+        db.execute("VACUUM")  # rebuilds the file, so no page with the old plain text is left in it
+        log.info("History encrypted: %d entries", plain)
     return db
 
 
@@ -201,16 +288,17 @@ def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY
         return seen
 
     newest = "max(?, coalesce((SELECT max(ts) FROM items), 0) + 1e-6)"  # strictly newest, even on clock ties
-    row = db.execute("SELECT id FROM items WHERE hash=?", (digest,)).fetchone()
+    row = db.execute("SELECT id FROM items WHERE hash=mac(?)", (digest,)).fetchone()  # S6: only the keyed hash
     if row:
         # Re-copy moves the entry up and keeps its stored formats (a plain-text paste must not strip them);
         # formats it did not have yet, e.g. HTML when the same text comes from a browser, are added.
+        # (length() of the encrypted data is 28 bytes more per format, negligible against the limit)
         stored = dict(db.execute("SELECT mime, length(data) FROM formats WHERE item_id=?", row))
         extra = [(row[0], n, d) for n, d in formats.items() if n not in stored]
         with db:
             db.execute(f"UPDATE items SET ts={newest} WHERE id=?", (time.time(), row[0]))
             if sum(stored.values()) + sum(len(d) for _, _, d in extra) <= max_bytes:
-                db.executemany("INSERT INTO formats VALUES(?,?,?)", extra)
+                db.executemany("INSERT INTO formats VALUES(?,?,enc(?))", extra)
         return seen
 
     size = sum(map(len, formats.values())) + (len(text.encode("utf-8", "surrogatepass")) if text else 0)
@@ -225,9 +313,10 @@ def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY
     label = label or ", ".join(sorted(formats))
 
     with db:
-        cur = db.execute(f"INSERT INTO items(ts, hash, text, thumb, label) VALUES({newest},?,?,?,?)",
+        cur = db.execute(f"INSERT INTO items(ts, hash, text, thumb, label) VALUES({newest},mac(?),enc(?),enc(?),enc(?))",
                          (time.time(), digest, text, thumb, label))
-        db.executemany("INSERT INTO formats VALUES(?,?,?)", [(cur.lastrowid, n, d) for n, d in formats.items()])
+        db.executemany("INSERT INTO formats VALUES(?,?,enc(?))",
+                       [(cur.lastrowid, n, d) for n, d in formats.items()])
         # H1/H3: only unpinned entries count towards the history size
         db.execute("DELETE FROM items WHERE pinned=0 AND id NOT IN "
                    "(SELECT id FROM items WHERE pinned=0 ORDER BY ts DESC, id DESC LIMIT ?)", (max_items,))
@@ -237,12 +326,13 @@ def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY
 def load(db, item_id):
     """Rebuild the clipboard content of one stored entry."""
     md = QMimeData()
-    for mime, data in db.execute("SELECT mime, data FROM formats WHERE item_id=?", (item_id,)):
-        md.setData(mime, data)
+    for mime, data in db.execute("SELECT mime, dec(data) FROM formats WHERE item_id=?", (item_id,)):
+        if data is not None:  # undecryptable format (see open_db)
+            md.setData(mime, data)
     png = md.data("image/png")
     if len(png):
         md.setImageData(QImage.fromData(png))  # lets Qt offer the native image type (TIFF on macOS)
-    row = db.execute("SELECT text FROM items WHERE id=?", (item_id,)).fetchone()
+    row = db.execute("SELECT dect(text) FROM items WHERE id=?", (item_id,)).fetchone()
     if row and row[0] is not None:
         md.setText(row[0])
     return md
@@ -320,9 +410,13 @@ class Row(QStyledItemDelegate):
 class Window(QWidget):
     hotkey = pyqtSignal()  # Linux: emitted from the pynput thread, Qt queues it into the GUI thread
 
-    def __init__(self, db, settings):
+    def __init__(self, db, settings, db_path=None):
+        """db=None: open the encrypted history at db_path with the key from the system keyring (S6)."""
         super().__init__()
         self.db, self.settings, self.last = db, settings, None
+        self.db_path, self.locked, self.notice, self.get_key = db_path, db is None, None, history_key
+        if self.locked:
+            self.unlock()
         self.info = {}  # item id -> (pinned, files missing) of the rows shown
         # File existence, checked once per popup, not per keystroke.
         # shortcut: a hanging network mount still stalls the popup once, skip such paths if that happens
@@ -423,16 +517,40 @@ class Window(QWidget):
             self.hide()
         super().changeEvent(event)
 
+    def unlock(self):
+        """S6: opens the history once the system keyring gives the key. Until then an empty in-memory list stands
+        in and nothing is recorded (what is copied meanwhile counts as seen, as in a pause); popup() retries.
+        A history the key does not fit is moved aside, not deleted: the old key may turn up again."""
+        try:
+            key = self.get_key(not is_encrypted(self.db_path))
+            try:
+                db = open_db(self.db_path, key)
+                self.notice = None
+            except WrongKey:
+                moved = f"{self.db_path}.unreadable-{time.strftime('%Y-%m-%d-%H%M%S')}"
+                os.replace(self.db_path, moved)
+                db = open_db(self.db_path, key)
+                self.notice = ("The history could not be decrypted with the key in the system keyring. "
+                               f"It was moved to {moved} and a new history was started.")
+                log.warning(self.notice)
+            os.chmod(self.db_path, 0o600)  # --db may point outside the private folder
+        except Exception as e:
+            log.exception("History locked, nothing is recorded")
+            self.notice = f"History locked, nothing is recorded: {e}. Details in clipboard.log."
+            self.db = self.db or open_db(":memory:", os.urandom(64))
+            return
+        self.db, self.locked = db, False
+
     def capture(self):
         try:
-            digest = save(self.db, QApplication.clipboard().mimeData(), self.last, not self.paused, self.max_items,
-                          self.max_bytes)
+            digest = save(self.db, QApplication.clipboard().mimeData(), self.last, not (self.paused or self.locked),
+                          self.max_items, self.max_bytes)
         except Exception:
             log.exception("Capturing the clipboard failed")
             return
         if digest and digest != self.last:
             self.last = digest
-            if not self.paused:
+            if not (self.paused or self.locked):
                 current = self.list.currentItem()
                 self.refresh(select=current.data(ID) if current and self.isVisible() else None)  # keep the choice
 
@@ -443,11 +561,12 @@ class Window(QWidget):
         self.list.clear()
         self.info.clear()
         pattern = self.search.text().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        # S6: content is decrypted in SQL functions; without a search term the filter is skipped (O6)
         rows = self.db.execute(  # O6: only the start of long texts, the row shows two lines
-            "SELECT id, name, label, thumb, ts, pinned, substr(text, 1, 400), "
-            "(SELECT data FROM formats WHERE item_id=items.id AND mime='text/uri-list') "
-            "FROM items WHERE coalesce(text, label) LIKE ?1 ESCAPE '\\' OR name LIKE ?1 ESCAPE '\\' "
-            "ORDER BY pinned DESC, ts DESC, id DESC", (f"%{pattern}%",))
+            "SELECT id, dect(name), dect(label), dec(thumb), ts, pinned, substr(dect(text), 1, 400), "
+            "(SELECT dec(data) FROM formats WHERE item_id=items.id AND mime='text/uri-list') "
+            "FROM items WHERE ?1 = '%%' OR coalesce(dect(text), dect(label)) LIKE ?1 ESCAPE '\\' "
+            "OR dect(name) LIKE ?1 ESCAPE '\\' ORDER BY pinned DESC, ts DESC, id DESC", (f"%{pattern}%",))
         style, today = self.style(), time.strftime("%Y-%m-%d")
         alt = "⌥" if MAC else "Alt+"
         for n, (item_id, name, label, thumb, ts, pinned, text, uris) in enumerate(rows):
@@ -507,8 +626,8 @@ class Window(QWidget):
             self.preview.setCurrentWidget(self.preview_text)
             return
         item_id = item.data(ID)
-        text, thumb = self.db.execute("SELECT text, thumb FROM items WHERE id=?", (item_id,)).fetchone()
-        formats = dict(self.db.execute("SELECT mime, data FROM formats WHERE item_id=?", (item_id,)))
+        text, thumb = self.db.execute("SELECT dect(text), thumb FROM items WHERE id=?", (item_id,)).fetchone()
+        formats = dict(self.db.execute("SELECT mime, dec(data) FROM formats WHERE item_id=?", (item_id,)))
         if thumb and "image/png" in formats and text is None:  # with text (e.g. spreadsheet cells) show text + formats
             pixmap = QPixmap()
             pixmap.loadFromData(formats["image/png"])
@@ -568,14 +687,14 @@ class Window(QWidget):
 
     def rename(self, item_id, text):
         """Stores a name (one line, trimmed, at most MAX_NAME characters); an empty name shows the preview again."""
-        row = self.db.execute("SELECT name FROM items WHERE id=?", (item_id,)).fetchone()
+        row = self.db.execute("SELECT dect(name) FROM items WHERE id=?", (item_id,)).fetchone()
         if row is None:  # deleted meanwhile
             return
         name = " ".join(text.split())[:MAX_NAME] or None
         if name == row[0]:
             return
         with self.db:
-            self.db.execute("UPDATE items SET name=? WHERE id=?", (name, item_id))
+            self.db.execute("UPDATE items SET name=enc(?) WHERE id=?", (name, item_id))
         log.info("Entry %d %s", item_id, "renamed" if name else "name removed")  # O4: never the name itself
         if not self.renaming():  # called directly, not from the editor (which refreshes in end_rename)
             self.refresh(select=item_id)
@@ -637,6 +756,8 @@ class Window(QWidget):
     def popup(self):
         """Hotkey: show the window at the mouse pointer, kept inside the screen."""
         self.exists.clear()
+        if self.locked:
+            self.unlock()  # the keyring may be unlocked by now
         self.search.blockSignals(True)
         self.search.clear()
         self.search.blockSignals(False)
@@ -649,8 +770,12 @@ class Window(QWidget):
         self.search.setFocus()
 
     def show_front(self):
-        self.hint.setText(PASTE_HINT)  # P7
-        self.hint.setVisible(self.send_paste is None)
+        notes = [self.notice] if self.notice else []  # S6: locked history or a history moved aside
+        notes += [PASTE_HINT] if self.send_paste is None else []  # P7
+        self.hint.setText("\n".join(notes))
+        self.hint.setVisible(bool(notes))
+        if not self.locked:
+            self.notice = None  # "moved aside" is shown once, "locked" until the history opens
         if ns_app():
             ns_app().activateIgnoringOtherApps_(True)  # a background app cannot raise its window otherwise
         self.show()
@@ -928,11 +1053,13 @@ def selftest(app):
     from PyQt6.QtTest import QTest
     tmp = tempfile.TemporaryDirectory()
     settings_path = os.path.join(tmp.name, "settings.ini")
-    db = open_db(":memory:")
+    secret = os.urandom(64)  # the real keyring is never touched
+    db = open_db(":memory:", secret)
     win = Window(db, QSettings(settings_path, QSettings.Format.IniFormat))
     cb = app.clipboard()
     count = lambda where="1": db.execute(f"SELECT count(*) FROM items WHERE {where}").fetchone()[0]
-    label = lambda row: db.execute("SELECT label FROM items WHERE id=?", (win.list.item(row).data(ID),)).fetchone()[0]
+    label = lambda row: db.execute("SELECT dect(label) FROM items WHERE id=?",
+                                   (win.list.item(row).data(ID),)).fetchone()[0]
     top = lambda: label(0)
     key = lambda k, mods=Qt.KeyboardModifier.NoModifier: QTest.keyClick(win.search, k, mods)
 
@@ -1031,7 +1158,7 @@ def selftest(app):
     assert win.list.currentRow() == 1, "Down in the search field must select the next entry"
     doomed = label(1)
     key(Qt.Key.Key_Delete)
-    assert count() == 3 and count(f"label='{doomed}'") == 0, "Delete must remove the selected entry"
+    assert count() == 3 and count(f"dect(label)='{doomed}'") == 0, "Delete must remove the selected entry"
     win.search.setText("o")
     win.search.selectAll()
     key(Qt.Key.Key_Delete)
@@ -1053,7 +1180,7 @@ def selftest(app):
     assert label(win.list.currentRow()) == chosen, "selection must survive a list rebuild"
     win.hide()
     with db:
-        db.execute("DELETE FROM items WHERE label IN ('total', 'from another app')")
+        db.execute("DELETE FROM items WHERE dect(label) IN ('total', 'from another app')")
 
     # H4: a file entry whose file is gone is marked and not pasted
     path = os.path.join(tmp.name, "file.txt")
@@ -1080,7 +1207,7 @@ def selftest(app):
     win.refresh()
     assert count("pinned=0") == 100 and count("pinned=1") == 1 and top() == pinned_label
     assert db.execute("SELECT count(*) FROM formats").fetchone()[0] <= 102, "trim must remove the formats too"
-    assert count("label='entry 4'") == 0 and count("label='entry 5'") == 1, "the oldest must go first"
+    assert count("dect(label)='entry 4'") == 0 and count("dect(label)='entry 5'") == 1, "the oldest must go first"
 
     # S2: pause records nothing, also not on resume, and is kept in the settings
     win.set_paused(True)
@@ -1088,7 +1215,7 @@ def selftest(app):
     assert QSettings(settings_path, QSettings.Format.IniFormat).value("paused", type=bool)
     win.set_paused(False)
     win.capture()
-    assert count("label='during pause'") == 0, "content copied during the pause must not be recorded"
+    assert count("dect(label)='during pause'") == 0, "content copied during the pause must not be recorded"
 
     # S3: clear history keeps pinned entries
     win.clear_history()
@@ -1114,7 +1241,7 @@ def selftest(app):
     win.popup()
     win.search.setText("named content")
     named_id = win.list.item(0).data(ID)
-    name_of = lambda: db.execute("SELECT name FROM items WHERE id=?", (named_id,)).fetchone()[0]
+    name_of = lambda: db.execute("SELECT dect(name) FROM items WHERE id=?", (named_id,)).fetchone()[0]
 
     def edit_name(text, finish=Qt.Key.Key_Return, meanwhile=None):
         # shortcut: opens the editor directly, the offscreen window does not reliably become active for F2
@@ -1157,14 +1284,70 @@ def selftest(app):
     assert cb.text() == "named content", "a name must never change what is pasted"
     win.hide()
 
-    # A database of 0.7.0 or older gets the pinned and name columns and keeps its entries
+    # A database of 0.7.0 or older gets the pinned and name columns, keeps its entries and (S6) is encrypted:
+    # no plain content is left in the file, and the re-keyed duplicate hash still finds the entry
     old_path = os.path.join(tmp.name, "old.db")
+    marker = "old secret marker"
     with sqlite3.connect(old_path) as old:
         old.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, hash TEXT UNIQUE, "
-                          "text TEXT, thumb BLOB, label TEXT); INSERT INTO items(ts, hash, text, label) "
-                          "VALUES(1, 'h', 'old', 'old');")
+                          "text TEXT, thumb BLOB, label TEXT); CREATE TABLE formats(item_id INTEGER, mime TEXT, "
+                          "data BLOB);")
+        old.execute("INSERT INTO items(ts, hash, text, label) VALUES(1, ?, ?, 'old')",
+                    (hashlib.sha256(marker.encode()).hexdigest(), marker))
+        old.execute("INSERT INTO formats VALUES(1, 'text/html', ?)", (b"<b>format marker</b>",))
     old.close()
-    assert open_db(old_path).execute("SELECT label, pinned, name FROM items").fetchall() == [("old", 0, None)]
+    db2 = open_db(old_path, secret)
+    assert db2.execute("SELECT dect(label), pinned, name FROM items").fetchall() == [("old", 0, None)]
+    assert db2.execute("SELECT dect(text), dec(data) FROM items, formats").fetchone() == (marker,
+                                                                                          b"<b>format marker</b>")
+    save(db2, text_md(marker))
+    save(db2, text_md("new secret marker"))
+    assert db2.execute("SELECT count(*) FROM items").fetchone()[0] == 2, "re-copy after encrypting is a duplicate"
+    db2.close()
+    with open(old_path, "rb") as f:
+        raw = f.read()
+    assert b"secret marker" not in raw and b"format marker" not in raw, "S6: no plain content in the file"
+    db2 = open_db(old_path, secret)  # opens again with the same key, nothing is encrypted twice
+    assert db2.execute("SELECT dect(text) FROM items ORDER BY id").fetchall() == [(marker,), ("new secret marker",)]
+    with db2:  # a plain row as 0.14.0 writes it after a downgrade must not break the list
+        db2.execute("INSERT INTO items(ts, hash, text) VALUES(3, 'plain hash', 'plain row')")
+    assert db2.execute("SELECT dect(text) FROM items WHERE ts=3").fetchone() == (None,)
+    with db2:
+        db2.execute("DELETE FROM items WHERE ts=3")
+    db2.close()
+    assert is_encrypted(old_path) and not is_encrypted(os.path.join(tmp.name, "missing.db"))
+    try:
+        open_db(old_path, os.urandom(64))
+        raise AssertionError("another key must be detected")
+    except WrongKey:
+        pass
+
+    # S6: a history the key does not fit is moved aside; without the keyring nothing is recorded until it works
+    other = Window(open_db(":memory:", secret), win.settings)
+    fresh = os.urandom(64)
+    asked = []
+    other.locked, other.db_path, other.get_key = True, old_path, lambda create: asked.append(create) or fresh
+    other.unlock()
+    moved = [n for n in os.listdir(tmp.name) if n.startswith("old.db.unreadable-")]
+    assert asked == [False], "no new key may be created while an encrypted history exists"
+    assert not other.locked and len(moved) == 1 and moved[0] in other.notice, "unreadable history kept aside"
+    assert other.db.execute("SELECT count(*) FROM items").fetchone()[0] == 0, "a new history was started"
+
+    def no_keyring(create):
+        raise RuntimeError("selftest: no keyring")
+    other.db.close()
+    other.locked, other.db, other.get_key = True, open_db(":memory:", secret), no_keyring
+    other.unlock()
+    copy(text_md("copied while locked"))
+    assert other.locked and other.notice.startswith("History locked")
+    assert other.db.execute("SELECT count(*) FROM items").fetchone()[0] == 0, "nothing recorded while locked"
+    other.get_key = lambda create: fresh
+    other.popup()  # the picker retries the keyring
+    assert not other.locked and other.list.count() == 0
+    assert len([n for n in os.listdir(tmp.name) if n.startswith("old.db.unreadable-")]) == 1, "key fits now"
+    other.hide()
+    other.db.close()
+    QApplication.clipboard().dataChanged.disconnect(other.capture)
 
     # O1: settings are clamped to their range and the size limit applies at once
     for name, value in (("history_size", 9999), ("max_entry_mb", 0), ("hotkey", "<ctrl>+<alt>+v")):
@@ -1173,7 +1356,7 @@ def selftest(app):
     assert win.max_items == MAX_ITEMS and win.max_bytes == 1024 * 1024
     assert win.hotkey_spec == (HOTKEY if MAC else "<ctrl>+<alt>+v")
     copy(text_md("two mb", **{"application/octet-stream": b"x" * (2 * 1024 * 1024)}))
-    assert count("label='two mb'") == 0, "the size limit setting must apply without restart"
+    assert count("dect(label)='two mb'") == 0, "the size limit setting must apply without restart"
 
     # O1: the dialog shows the current values and OK stores the edited ones
     def edit_and_ok():
@@ -1267,9 +1450,7 @@ def main():
     for name, value in ignored.items():
         log.info("Ignored %s=%s (plugins of another Qt installation)", name, value)
 
-    db = open_db(db_path)
-    os.chmod(db_path, 0o600)  # --db may point outside the private folder
-    win = Window(db, QSettings(os.path.join(data_dir, "settings.ini"), QSettings.Format.IniFormat))
+    win = Window(None, QSettings(os.path.join(data_dir, "settings.ini"), QSettings.Format.IniFormat), db_path)
     if win.paused:
         log.info("Recording is paused (tray menu: Pause recording)")
     win.db_arg = args.db
@@ -1278,6 +1459,8 @@ def main():
     if QSystemTrayIcon.isSystemTrayAvailable():
         app.setQuitOnLastWindowClosed(False)  # closing the window keeps recording, quit via tray
         setup_tray(app, win)
+        if win.notice:  # S6: locked or moved aside; the window below shows it too
+            win.tray_parts[0].showMessage("Clipboard", win.notice, QSystemTrayIcon.MessageIcon.Warning)
     else:
         log.warning("No system tray available: closing the window quits the app")
     win.show_front()
