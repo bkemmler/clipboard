@@ -164,7 +164,7 @@ stores it, Esc cancels. An empty text is refused with a message.
 | Hotkey (Linux)        | pynput syntax, e.g. `<cmd>+v` (Super+V) or `<ctrl>+<alt>+v`; needs at least one of `<ctrl>`, `<alt>`, `<cmd>`, `<shift>`. Applies at once; an invalid hotkey is rejected with a message and the previous one stays. Fixed to Cmd+Shift+V on macOS. |
 | Start at login        | Creates or removes the autostart entry (see Usage).                  |
 | Skip passwords from password managers | On by default: content that KeePassXC, 1Password and others mark as secret is not recorded (log line without content). |
-| Open at               | **mouse pointer** (default) or **last position**: the picker opens where it was last closed, with its size. If that spot is on no screen, it opens at the mouse pointer. |
+| Open at               | **mouse pointer** (default) or **last position**: the picker opens where it was last closed, with its size. If that spot is on no screen any more (monitor removed), it is moved back onto a screen, or opens at the mouse pointer. |
 
 ### Tray menu
 

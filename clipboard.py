@@ -6,7 +6,7 @@ Changelog:
   1.0.0  2026-12-19  Settings "Skip passwords from password managers" (S1, on by default) and "Open at: mouse
                      pointer / last position" (P1; position and size are kept, off-screen falls back to the
                      pointer). Placeholders {date}, {time} and {clipboard} in snippets, filled in when pasted
-                     (P15). Filter tabs All / Pinned / Snippets / Images in the picker, Ctrl+Tab for the
+                     (P15; a password in {clipboard} stays out of the history). Filter tabs All / Pinned / Snippets / Images in the picker, Ctrl+Tab for the
                      next (P16). "Edit and paste..." (Ctrl/Cmd+E) edits the text once and pastes it as plain
                      text, the entry stays unchanged (P17, was wish W6).
   0.18.0 2026-12-19  Fix: a click on the title bar (to move the window) closed the picker on X11 (Cinnamon); losing
@@ -119,7 +119,7 @@ PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V
               "Privacy & Security, then restart Clipboard." if MAC else
               "Direct paste is off (see clipboard.log): the entry goes to the clipboard, press Ctrl+V.")
 # P16: filter tabs of the picker and their SQL condition (Pinned includes snippets, Images includes text+image)
-FILTERS = (("All", "1"), ("Pinned", "pinned=1"), ("Snippets", "snippet=1"), ("Images", "thumb IS NOT NULL"))
+FILTERS = (("All", "1"), ("Pinned", "(pinned=1 OR snippet=1)"), ("Snippets", "snippet=1"), ("Images", "thumb IS NOT NULL"))
 ID = Qt.ItemDataRole.UserRole
 SNIPPET, STAMP, BADGE = (Qt.ItemDataRole(Qt.ItemDataRole.UserRole + n) for n in (1, 2, 3))  # P12 row parts
 ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clipboard.svg")
@@ -619,6 +619,7 @@ class Window(QWidget):
     def hideEvent(self, event):
         if self.open_at == "last":  # P1: position and size for the next popup
             self.settings.setValue("geometry", self.saveGeometry())
+            self.settings.sync()  # survives a kill or logout
         super().hideEvent(event)
 
     def unlock(self):
@@ -761,8 +762,8 @@ class Window(QWidget):
         actions = {menu.addAction("Paste"): self.paste,
                    menu.addAction("Paste as plain text"): lambda it: self.paste(it, plain=True)}
         edit = menu.addAction("Edit and paste...\t" + native("Ctrl+E"))  # P17: text entries only
-        edit.setEnabled(bool(self.db.execute("SELECT text IS NOT NULL FROM items WHERE id=?",
-                                             (item_id,)).fetchone()[0]))
+        row = self.db.execute("SELECT text IS NOT NULL FROM items WHERE id=?", (item_id,)).fetchone()
+        edit.setEnabled(bool(row and row[0]))  # the entry may have been trimmed away meanwhile
         actions[edit] = self.edit_and_paste
         actions[menu.addAction("Unpin" if self.info[item_id][0] else "Pin")] = self.toggle_pin
         actions[menu.addAction("Rename...\tF2")] = self.start_rename
@@ -873,15 +874,23 @@ class Window(QWidget):
     def restore(self, item, plain=False, text=None):
         """Puts an entry on the clipboard; `text` instead pastes that plain text (W6: edited before pasting)."""
         try:
+            clip = QApplication.clipboard().mimeData()
+            # S1: text built from a secret clipboard ({clipboard}, edited) keeps its password-manager marks
+            secrets = {name: clip.data(name) for name in (clip.formats() if clip else ())
+                       if any(marker in name for marker in SECRET_MARKERS)}
             md = load(self.db, item.data(ID)) if text is None else QMimeData()
-            if text is not None:
+            built = text is not None
+            if built:
                 md.setText(text)
             elif self.info.get(item.data(ID), (False, False, False))[2] and md.hasText():  # P15: snippet
                 md.setText(fill_placeholders(md.text(), QApplication.clipboard().text()))
+                built = True
             if plain and md.hasText():  # P4; entries without text are pasted unchanged
                 text = md.text()
                 md = QMimeData()
                 md.setText(text)
+            for name, value in secrets.items() if built else ():
+                md.setData(name, value)
             QApplication.clipboard().setMimeData(md)
         except Exception:
             log.exception("Restoring an entry failed")
@@ -1666,7 +1675,8 @@ def selftest(app):
     win.move(9000, 9000)
     win.hide()
     win.popup()
-    assert QApplication.screenAt(win.geometry().center()), "a position off every screen falls back to the pointer"
+    # restoreGeometry already pulls it back onto a screen; the pointer fallback covers what Qt does not
+    assert QApplication.screenAt(win.geometry().center()), "a position off every screen must not stay there"
     win.hide()
     win.settings.setValue("open_at", "mouse")
     win.load_settings()
@@ -1754,6 +1764,10 @@ def selftest(app):
     assert cb.text() in (before, stamped()), "placeholders filled in (either side of a minute change)"
     assert load(db, stamp).text() == "On {date} at {time}: {clipboard} {other}", "the snippet is unchanged"
     assert fill_placeholders("{clipboard}", "{date}") == "{date}" and fill_placeholders("a{clipboard}b", "") == "ab"
+    copy(text_md("pw in stamp", **{"x-kde-passwordManagerHint": b"secret"}))  # S1 must hold for {clipboard}
+    win.paste(win.find(stamp))
+    app.processEvents()
+    assert "pw in stamp" in cb.text() and count("dect(text) LIKE '%pw in stamp%'") == 0, "secret kept out"
     copy(text_md("plain {date}"))
     plain_id = db.execute("SELECT id FROM items WHERE dect(text)='plain {date}'").fetchone()[0]
     copy(text_md("other"))
@@ -1777,7 +1791,7 @@ def selftest(app):
     assert win.filter.currentIndex() == 3 and len(shown_ids()) == count("thumb IS NOT NULL") > 0, "Images"
     assert win.list.item(0).data(BADGE).endswith("1"), "Alt+n counts the visible entries"
     win.filter.setCurrentIndex(1)
-    assert len(shown_ids()) == count("pinned=1"), "Pinned"
+    assert len(shown_ids()) == count(FILTERS[1][1]), "Pinned"
     win.hide()
     win.popup()
     assert win.filter.currentIndex() == 0 and win.list.count() == count(), "a new popup shows all"
