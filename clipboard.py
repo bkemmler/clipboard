@@ -6,7 +6,9 @@ Changelog:
   1.0.0  2026-12-19  Settings "Skip passwords from password managers" (S1, on by default) and "Open at: mouse
                      pointer / last position" (P1; position and size are kept, off-screen falls back to the
                      pointer). Placeholders {date}, {time} and {clipboard} in snippets, filled in when pasted
-                     (P15).
+                     (P15). Filter tabs All / Pinned / Snippets / Images in the picker, Ctrl+Tab for the
+                     next (P16). "Edit and paste..." (Ctrl/Cmd+E) edits the text once and pastes it as plain
+                     text, the entry stays unchanged (P17, was wish W6).
   0.18.0 2026-12-19  Fix: a click on the title bar (to move the window) closed the picker on X11 (Cinnamon); losing
                      the focus closes it only with the pointer outside the window frame.
   0.17.0 2026-12-19  Clear the search (P14): ✕ button in the search field; Esc first empties the search, then
@@ -116,6 +118,8 @@ PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V
               "Accessibility and Input Monitoring for the program that runs Clipboard in System Settings > "
               "Privacy & Security, then restart Clipboard." if MAC else
               "Direct paste is off (see clipboard.log): the entry goes to the clipboard, press Ctrl+V.")
+# P16: filter tabs of the picker and their SQL condition (Pinned includes snippets, Images includes text+image)
+FILTERS = (("All", "1"), ("Pinned", "pinned=1"), ("Snippets", "snippet=1"), ("Images", "thumb IS NOT NULL"))
 ID = Qt.ItemDataRole.UserRole
 SNIPPET, STAMP, BADGE = (Qt.ItemDataRole(Qt.ItemDataRole.UserRole + n) for n in (1, 2, 3))  # P12 row parts
 ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clipboard.svg")
@@ -499,6 +503,9 @@ class Window(QWidget):
         self.resize(820, 580)  # about 9 rows (P12)
         self.search = QLineEdit(placeholderText="Search...", objectName="search")  # styled, see STYLE
         self.search.setClearButtonEnabled(True)  # P14: the ✕ shows while there is text
+        self.filter = QTabBar(drawBase=False, expanding=False, focusPolicy=Qt.FocusPolicy.NoFocus)  # P16
+        for title, _ in FILTERS:
+            self.filter.addTab(title)
         self.list = QListWidget(uniformItemSizes=True)  # O6: 500 rows of mixed fonts took ~0.3 s to measure
         self.list.setIconSize(QSize(Row.ICON, Row.ICON))
         self.list.setSpacing(1)
@@ -520,10 +527,12 @@ class Window(QWidget):
         self.hint.hide()
         layout = QVBoxLayout(self)
         layout.addWidget(self.search)
+        layout.addWidget(self.filter)
         layout.addWidget(splitter)
         layout.addWidget(self.hint)
 
         self.search.textChanged.connect(self.refresh)
+        self.filter.currentChanged.connect(self.refresh)
         # P14: the ✕ takes no focus; after it emptied the search, typing goes there even if the list had the focus
         self.search.textEdited.connect(lambda text: text or self.search.setFocus())
         self.search.installEventFilter(self)
@@ -536,6 +545,10 @@ class Window(QWidget):
         QShortcut(QKeySequence("Ctrl+P"), self).activated.connect(lambda: self.toggle_pin(self.list.currentItem()))
         QShortcut(QKeySequence("F2"), self).activated.connect(lambda: self.start_rename(self.list.currentItem()))
         QShortcut(QKeySequence("Ctrl+N"), self).activated.connect(lambda: self.edit_snippet(None))  # P13
+        QShortcut(QKeySequence("Ctrl+E"), self).activated.connect(lambda: self.edit_and_paste(self.list.currentItem()))
+        # P16: next filter; the physical Control key on macOS too (Qt's Meta), Cmd+Tab is the app switcher there
+        QShortcut(QKeySequence("Meta+Tab" if MAC else "Ctrl+Tab"), self).activated.connect(
+            lambda: self.filter.setCurrentIndex((self.filter.currentIndex() + 1) % self.filter.count()))
         for n in range(1, 10):  # P5; Qt maps Ctrl to Cmd on macOS, Alt is Option there
             QShortcut(QKeySequence(f"Alt+{n}"), self).activated.connect(lambda n=n: self.paste(self.list.item(n - 1)))
         self.hotkey.connect(self.popup)
@@ -656,8 +669,9 @@ class Window(QWidget):
         rows = self.db.execute(  # O6: only the start of long texts, the row shows two lines
             "SELECT id, dect(name), dect(label), dec(thumb), ts, pinned, substr(dect(text), 1, 400), "
             "(SELECT dec(data) FROM formats WHERE item_id=items.id AND mime='text/uri-list'), snippet "
-            "FROM items WHERE ?1 = '%%' OR coalesce(dect(text), dect(label)) LIKE ?1 ESCAPE '\\' "
-            "OR dect(name) LIKE ?1 ESCAPE '\\' ORDER BY pinned DESC, ts DESC, id DESC", (f"%{pattern}%",))
+            f"FROM items WHERE {FILTERS[max(0, self.filter.currentIndex())][1]} AND (?1 = '%%' OR "
+            "coalesce(dect(text), dect(label)) LIKE ?1 ESCAPE '\\' OR dect(name) LIKE ?1 ESCAPE '\\') "
+            "ORDER BY pinned DESC, ts DESC, id DESC", (f"%{pattern}%",))
         style, today = self.style(), time.strftime("%Y-%m-%d")
         alt = "⌥" if MAC else "Alt+"
         for n, (item_id, name, label, thumb, ts, pinned, text, uris, typed) in enumerate(rows):  # typed: P13 snippet
@@ -743,14 +757,18 @@ class Window(QWidget):
             return
         item_id = item.data(ID)
         menu = QMenu(self)
+        native = lambda keys: QKeySequence(keys).toString(QKeySequence.SequenceFormat.NativeText)
         actions = {menu.addAction("Paste"): self.paste,
-                   menu.addAction("Paste as plain text"): lambda it: self.paste(it, plain=True),
-                   menu.addAction("Unpin" if self.info[item_id][0] else "Pin"): self.toggle_pin,
-                   menu.addAction("Rename...\tF2"): self.start_rename}
+                   menu.addAction("Paste as plain text"): lambda it: self.paste(it, plain=True)}
+        edit = menu.addAction("Edit and paste...\t" + native("Ctrl+E"))  # P17: text entries only
+        edit.setEnabled(bool(self.db.execute("SELECT text IS NOT NULL FROM items WHERE id=?",
+                                             (item_id,)).fetchone()[0]))
+        actions[edit] = self.edit_and_paste
+        actions[menu.addAction("Unpin" if self.info[item_id][0] else "Pin")] = self.toggle_pin
+        actions[menu.addAction("Rename...\tF2")] = self.start_rename
         if self.info[item_id][2]:
             actions[menu.addAction("Edit snippet...")] = self.edit_snippet
-        actions[menu.addAction("New snippet...\t" + QKeySequence("Ctrl+N").toString(
-            QKeySequence.SequenceFormat.NativeText))] = lambda it: self.edit_snippet(None)
+        actions[menu.addAction("New snippet...\t" + native("Ctrl+N"))] = lambda it: self.edit_snippet(None)
         actions[menu.addAction("Delete")] = self.delete
         chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
         item = self.find(item_id)  # the old row object may be gone: the list is rebuilt on clipboard changes
@@ -776,6 +794,19 @@ class Window(QWidget):
         if saved is not None:
             log.info("Snippet %d %s", saved, "created" if item_id is None else "edited")  # O4: never the text
             self.refresh(select=saved)
+
+    def edit_and_paste(self, item):
+        """P17: edits the text of an entry once and pastes it as plain text; the entry itself stays unchanged."""
+        if item is None:
+            return
+        text = self.paste_text(item)
+        if text is None:
+            self.hint.setText("This entry has no text to edit.")
+            self.hint.show()
+            return
+        edited = edit_dialog(self, text)
+        if edited is not None:
+            self.paste(item, text=edited)
 
     def start_rename(self, item):
         """Opens the name editor in the row (Enter saves, Esc cancels). See NameEditor and rename()."""
@@ -881,9 +912,12 @@ class Window(QWidget):
         self.exists.clear()
         if self.locked:
             self.unlock()  # the keyring may be unlocked by now
-        self.search.blockSignals(True)
+        for widget in (self.search, self.filter):  # P14/P16: every popup starts with an empty search and "All"
+            widget.blockSignals(True)
         self.search.clear()
-        self.search.blockSignals(False)
+        self.filter.setCurrentIndex(0)
+        for widget in (self.search, self.filter):
+            widget.blockSignals(False)
         self.refresh()  # always: files may have been deleted since the last refresh (H4)
         # P1: at the last position if set and still on a screen (a monitor may be unplugged), else at the pointer
         if not (self.open_at == "last" and self.restoreGeometry(self.settings.value("geometry", QByteArray(), type=QByteArray))
@@ -1069,6 +1103,26 @@ def snippet_dialog(win, item_id=None):
         ns_app().activateIgnoringOtherApps_(True)  # opened from the tray, a background app's dialog stays behind
     dialog.exec()
     return saved[0] if saved else None
+
+
+def edit_dialog(win, text):
+    """P17: the text to paste, editable once. Returns the edited text (Paste or Ctrl/Cmd+Enter) or None (Esc)."""
+    dialog = QDialog(win)
+    dialog.setWindowTitle("Edit and paste")
+    dialog.resize(480, 320)
+    layout = QVBoxLayout(dialog)
+    editor = QPlainTextEdit()
+    editor.setPlainText(text)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+    buttons.addButton(QPushButton("Paste"), QDialogButtonBox.ButtonRole.AcceptRole)
+    layout.addWidget(editor)
+    layout.addWidget(buttons)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)  # Esc too
+    for keys in ("Ctrl+Return", "Ctrl+Enter"):  # Cmd on macOS
+        QShortcut(QKeySequence(keys), dialog).activated.connect(dialog.accept)
+    editor.setFocus()
+    return editor.toPlainText() if dialog.exec() else None
 
 
 def settings_dialog(win):
@@ -1706,6 +1760,57 @@ def selftest(app):
     win.restore(win.find(plain_id))
     app.processEvents()
     assert cb.text() == "plain {date}", "only snippets have placeholders"
+
+    # P16: filter tabs work together with the search, Ctrl+Tab goes to the next, every popup starts with "All"
+    picture = QMimeData()
+    picture.setImageData(img)
+    copy(picture)
+    win.popup()
+    assert QTest.qWaitForWindowActive(win, 1000)
+    shown_ids = lambda: [win.list.item(i).data(ID) for i in range(win.list.count())]
+    win.filter.setCurrentIndex(2)  # Snippets
+    assert len(shown_ids()) == count("snippet=1") and all(win.info[i][2] for i in shown_ids())
+    win.search.setText("Stamp")
+    assert shown_ids() == [stamp], "filter and search together"
+    win.search.clear()
+    key(Qt.Key.Key_Tab, Qt.KeyboardModifier.MetaModifier if MAC else Qt.KeyboardModifier.ControlModifier)
+    assert win.filter.currentIndex() == 3 and len(shown_ids()) == count("thumb IS NOT NULL") > 0, "Images"
+    assert win.list.item(0).data(BADGE).endswith("1"), "Alt+n counts the visible entries"
+    win.filter.setCurrentIndex(1)
+    assert len(shown_ids()) == count("pinned=1"), "Pinned"
+    win.hide()
+    win.popup()
+    assert win.filter.currentIndex() == 0 and win.list.count() == count(), "a new popup shows all"
+
+    # P17: Ctrl+E edits the text once and pastes it as plain text; the entry stays unchanged, Esc pastes nothing
+    win.list.setCurrentRow(shown_ids().index(stamp))
+    edits = []
+
+    def edit_once(text, accept=True):
+        dialog = app.activeModalWidget()
+        editor = dialog.findChild(QPlainTextEdit)
+        edits.append(editor.toPlainText())
+        editor.setPlainText(text)
+        if accept:
+            QTest.keyClick(editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        else:
+            dialog.reject()
+    QTimer.singleShot(100, lambda: edit_once("edited once"))
+    key(Qt.Key.Key_E, Qt.KeyboardModifier.ControlModifier)
+    QTest.qWait(PASTE_DELAY_MS + 200)
+    assert len(edits) == 1 and edits[0].startswith("On 2") and "{date}" not in edits[0], "placeholders filled in"
+    assert pasted[-1] == "edited once" and not win.isVisible(), "the edited text is pasted"
+    assert load(db, stamp).text() == "On {date} at {time}: {clipboard} {other}", "the entry stays unchanged"
+    win.popup()
+    before = list(pasted)
+    QTimer.singleShot(100, lambda: edit_once("never", accept=False))
+    win.edit_and_paste(win.find(stamp))
+    QTest.qWait(PASTE_DELAY_MS + 50)
+    assert pasted == before and win.isVisible(), "Esc in the dialog pastes nothing"
+    picture_id = db.execute("SELECT id FROM items WHERE thumb IS NOT NULL AND text IS NULL").fetchone()[0]
+    win.edit_and_paste(win.find(picture_id))
+    assert not win.hint.isHidden() and "no text" in win.hint.text(), "an image has no text to edit"
+    win.hide()
     entries = count()
     win.clear_history()
     assert count("snippet=1") == 5, "clear history keeps snippets"
