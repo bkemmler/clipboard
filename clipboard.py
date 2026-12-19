@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS).
 
-Version: 0.17.0
+Version: 0.18.0
 Changelog:
+  0.18.0 2026-12-19  Fix: a click on the title bar (to move the window) closed the picker on X11 (Cinnamon); losing
+                     the focus closes it only with the pointer outside the window frame.
   0.17.0 2026-12-19  Clear the search (P14): ✕ button in the search field; Esc first empties the search, then
                      closes the picker.
   0.16.0 2026-12-18  Snippets (P13): "New snippet..." (tray, context menu, Ctrl/Cmd+N) stores typed plain
@@ -81,7 +83,7 @@ import time
 import keyring
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QRect, QSettings, QSize, QStandardPaths,
+from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QPoint, QRect, QSettings, QSize, QStandardPaths,
                           Qt, QTimer, QUrl, pyqtSignal)
 from PyQt6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPalette, QPixmap,
                          QShortcut)
@@ -91,7 +93,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog
                              QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
                              QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -572,9 +574,12 @@ class Window(QWidget):
             self.hide()
 
     def changeEvent(self, event):
-        # P2: a click outside closes the picker (menus and dialogs of this app do not count)
+        # P2: a click outside closes the picker (menus and dialogs of this app do not count). The pointer must be
+        # outside the frame: a click on the title bar also takes the focus away on X11 (Cinnamon), to move the window.
+        # shortcut: switching away by keyboard with the pointer over the picker leaves it open, Esc closes it then
         if (event.type() == QEvent.Type.ActivationChange and self.isVisible() and not self.isActiveWindow()
-                and not QApplication.activePopupWidget() and not QApplication.activeModalWidget()):
+                and not QApplication.activePopupWidget() and not QApplication.activeModalWidget()
+                and not self.frameGeometry().contains(QCursor.pos())):
             self.hide()
         super().changeEvent(event)
 
@@ -1306,6 +1311,20 @@ def selftest(app):
     assert win.list.count() == count() and win.list.currentRow() == 0, "full list, top entry selected"
     key(Qt.Key.Key_Escape)
     assert not win.isVisible(), "Esc on an empty search closes the picker"
+
+    # P2: losing the focus closes the picker only with the pointer outside its frame (title bar click on X11)
+    win.popup()
+    lost = lambda: QApplication.sendEvent(win, QEvent(QEvent.Type.ActivationChange))
+    QCursor.setPos(win.frameGeometry().center())
+    if not win.isActiveWindow() and QCursor.pos() == win.frameGeometry().center():  # offscreen: never active
+        lost()
+        assert win.isVisible(), "a click on the own window (title bar) must not close the picker"
+        QCursor.setPos(win.frameGeometry().bottomRight() + QPoint(50, 50))
+        lost()
+        assert not win.isVisible(), "a click outside closes the picker"
+    else:
+        print("selftest: focus-loss part skipped, pointer or activation not controllable here")
+    win.hide()
 
     # Re-copy of known text adds formats it did not have (plain first, then rich from a browser)
     copy(text_md("total"))

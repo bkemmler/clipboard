@@ -1,6 +1,6 @@
 # Clipboard
 
-Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.17.0
+Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.18.0
 (milestone 3, operation, plus packages, encrypted history, snippets and a clearable search; see
 `REQUIREMENTS.md`).
 
@@ -19,7 +19,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_0.17.0_all.deb
+sudo apt install ./clipboard_0.18.0_all.deb
 ```
 
 Then start **Clipboard** from the menu or run `clipboard`. Updates: install the
@@ -103,7 +103,7 @@ selected entry: full text, the image, the file paths, and the stored formats.
 | Delete                                | Deletes the entry. In the search field only when the cursor is at the end of the text. |
 | Right click                           | Menu: Paste, Paste as plain text, Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete. |
 | Esc                                   | Empties the search if it has text, otherwise hides the picker. |
-| Click outside                         | Hides the picker.                                          |
+| Click outside                         | Hides the picker. A click on its title bar (to move it) does not. |
 
 Pasting sends Ctrl+V (Linux) or Cmd+V (macOS). Linux terminals need
 Ctrl+Shift+V: there the entry is on the clipboard and you press that yourself.
@@ -281,8 +281,8 @@ attaches both to a new GitHub release. The tag must match `VERSION` in
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v0.17.0
-git push origin v0.17.0
+git tag v0.18.0
+git push origin v0.18.0
 ```
 
 Watch the run under **Actions** on GitHub. Both scripts also work locally and

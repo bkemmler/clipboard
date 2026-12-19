@@ -1,7 +1,7 @@
 # Clipboard - Requirements Specification
 
 Version 1.6, 2026-12-19. Status: agreed. Implementation status as of
-Clipboard 0.17.0. New in 1.6: clearing the search (P14; P2 adjusted for Esc).
+Clipboard 0.18.0. New in 1.6: clearing the search (P14; P2 adjusted for Esc).
 New in 1.5: snippets (P13, was wish W5), new wish W8.
 New in 1.4: encrypted history (S6, was wish W4).
 New in 1.3: renaming entries (P11) and a modern look (P12).
@@ -78,7 +78,7 @@ line; accepted by the author.
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
 | P1  | A global hotkey opens the picker at the mouse position. Default: Super+V on Linux and Windows, Cmd+Shift+V on macOS. Configurable. | Press the hotkey while another application is active; the picker appears at the mouse pointer. | ✅ ⬜ |
-| P2  | The picker is fully usable by keyboard: typing filters immediately, arrow keys select, Esc (on an empty search, see P14) or a click outside closes. | Operate the picker without touching the mouse. | ✅ ⬜ |
+| P2  | The picker is fully usable by keyboard: typing filters immediately, arrow keys select, Esc (on an empty search, see P14) or a click outside closes; a click on its title bar (to move it) does not. | Operate the picker without touching the mouse. | ✅ ⬜ |
 | P3  | Enter performs a direct paste of the selected entry into the previously active application. | With a text editor active: hotkey, select, Enter; the text appears in the editor. | ✅ ⬜ |
 | P4  | Shift+Enter pastes the entry as plain text without formatting. | Paste a formatted entry into a word processor with Shift+Enter; no formatting arrives. | ✅ ⬜ |
 | P5  | Alt+1 to Alt+9 directly paste the entry at that position. | Alt+2 pastes the second visible entry. | ✅ ⬜ |
