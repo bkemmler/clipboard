@@ -5,7 +5,8 @@ Version: 1.0.0
 Changelog:
   1.0.0  2026-12-19  Settings "Skip passwords from password managers" (S1, on by default) and "Open at: mouse
                      pointer / last position" (P1; position and size are kept, off-screen falls back to the
-                     pointer).
+                     pointer). Placeholders {date}, {time} and {clipboard} in snippets, filled in when pasted
+                     (P15).
   0.18.0 2026-12-19  Fix: a click on the title bar (to move the window) closed the picker on X11 (Cinnamon); losing
                      the focus closes it only with the pointer outside the window frame.
   0.17.0 2026-12-19  Clear the search (P14): ✕ button in the search field; Esc first empties the search, then
@@ -394,6 +395,16 @@ def save_snippet(db, text, name, item_id=None, max_bytes=MAX_ENTRY_BYTES):
             raise ValueError("The entry no longer exists.")  # unpinned and trimmed away while the dialog was open
         db.execute("DELETE FROM formats WHERE item_id=?", (item_id,))  # e.g. HTML of the old text
     return item_id
+
+
+def fill_placeholders(text, clipboard):
+    """P15: {date}, {time} and {clipboard} (the text on the clipboard, empty if none) in a snippet at paste time.
+    Other braces stay as typed. {clipboard} goes last, so braces in the clipboard text are not replaced."""
+    now = time.localtime()
+    for placeholder, value in (("{date}", time.strftime("%Y-%m-%d", now)), ("{time}", time.strftime("%H:%M", now)),
+                               ("{clipboard}", clipboard)):
+        text = text.replace(placeholder, value)
+    return text
 
 
 class Row(QStyledItemDelegate):
@@ -819,9 +830,23 @@ class Window(QWidget):
         self.settings.sync()
         log.info("Recording %s", "paused" if paused else "resumed")
 
-    def restore(self, item, plain=False):
+    def paste_text(self, item):
+        """The text an entry pastes (P15: placeholders of a snippet filled in), or None without text."""
+        md = load(self.db, item.data(ID))
+        if not md.hasText():
+            return None
+        if self.info.get(item.data(ID), (False, False, False))[2]:
+            return fill_placeholders(md.text(), QApplication.clipboard().text())
+        return md.text()
+
+    def restore(self, item, plain=False, text=None):
+        """Puts an entry on the clipboard; `text` instead pastes that plain text (W6: edited before pasting)."""
         try:
-            md = load(self.db, item.data(ID))
+            md = load(self.db, item.data(ID)) if text is None else QMimeData()
+            if text is not None:
+                md.setText(text)
+            elif self.info.get(item.data(ID), (False, False, False))[2] and md.hasText():  # P15: snippet
+                md.setText(fill_placeholders(md.text(), QApplication.clipboard().text()))
             if plain and md.hasText():  # P4; entries without text are pasted unchanged
                 text = md.text()
                 md = QMimeData()
@@ -830,15 +855,15 @@ class Window(QWidget):
         except Exception:
             log.exception("Restoring an entry failed")
 
-    def paste(self, item, plain=False):
-        """Direct paste: entry to the clipboard, give focus back, send the paste keystroke."""
+    def paste(self, item, plain=False, text=None):
+        """Direct paste: entry (or the edited `text`) to the clipboard, give focus back, send the paste keystroke."""
         if item is None:
             return
-        if self.info.get(item.data(ID), (False, False))[1]:
+        if text is None and self.info.get(item.data(ID), (False, False))[1]:
             self.hint.setText("The files of this entry no longer exist, it cannot be pasted.")  # H4
             self.hint.show()
             return
-        self.restore(item, plain)
+        self.restore(item, plain, text)
         self.hide()
         if ns_app():
             ns_app().hide_(None)  # macOS only returns focus to the previous app when this app hides
@@ -1665,9 +1690,25 @@ def selftest(app):
             raise AssertionError("a vanished entry must be reported")
         except ValueError:
             pass
+    # P15: placeholders of a snippet are filled in when it is pasted, the snippet keeps them
+    stamp = save_snippet(db, "On {date} at {time}: {clipboard} {other}", "Stamp")
+    copy(text_md("from clipboard"))
+    stamped = lambda: f"On {time.strftime('%Y-%m-%d')} at {time.strftime('%H:%M')}: from clipboard {{other}}"
+    before = stamped()
+    win.paste(win.find(stamp))
+    app.processEvents()
+    assert cb.text() in (before, stamped()), "placeholders filled in (either side of a minute change)"
+    assert load(db, stamp).text() == "On {date} at {time}: {clipboard} {other}", "the snippet is unchanged"
+    assert fill_placeholders("{clipboard}", "{date}") == "{date}" and fill_placeholders("a{clipboard}b", "") == "ab"
+    copy(text_md("plain {date}"))
+    plain_id = db.execute("SELECT id FROM items WHERE dect(text)='plain {date}'").fetchone()[0]
+    copy(text_md("other"))
+    win.restore(win.find(plain_id))
+    app.processEvents()
+    assert cb.text() == "plain {date}", "only snippets have placeholders"
     entries = count()
     win.clear_history()
-    assert count("snippet=1") == 4, "clear history keeps snippets"
+    assert count("snippet=1") == 5, "clear history keeps snippets"
     win.hide()
 
     # O2: autostart entry is created with this script and removed again (temp path, real login items untouched)
