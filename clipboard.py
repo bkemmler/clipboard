@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS).
 
-Version: 1.0.0
+Version: 1.1.0
 Changelog:
+  1.1.0  2026-12-20  Text recognition (P18): Ctrl/Cmd+E or "Recognize text and paste..." on an image entry reads
+                     its German and English text (tesseract on Linux, Apple Vision on macOS) in the background and
+                     opens it in the "Edit and paste" dialog. Nothing is written to disk or stored, the log gets
+                     the duration only; a missing tesseract shows the install command.
   1.0.0  2026-12-19  Settings "Skip passwords from password managers" (S1, on by default) and "Open at: mouse
                      pointer / last position" (P1; position and size are kept, off-screen falls back to the
                      pointer). Placeholders {date}, {time} and {clipboard} in snippets, filled in when pasted
@@ -81,6 +85,7 @@ import logging.handlers
 import os
 import plistlib
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -91,8 +96,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QPoint, QRect, QSettings, QSize, QStandardPaths,
                           Qt, QTimer, QUrl, pyqtSignal)
-from PyQt6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPalette, QPixmap,
-                         QShortcut)
+from PyQt6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPalette,
+                         QPixmap, QShortcut)
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                              QFormLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
@@ -100,7 +105,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabBar, QToolButton,
                              QVBoxLayout, QWidget)
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -120,6 +125,9 @@ PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V
               "Direct paste is off (see clipboard.log): the entry goes to the clipboard, press Ctrl+V.")
 # P16: filter tabs of the picker and their SQL condition (Pinned includes snippets, Images includes text+image)
 FILTERS = (("All", "1"), ("Pinned", "(pinned=1 OR snippet=1)"), ("Snippets", "snippet=1"), ("Images", "thumb IS NOT NULL"))
+OCR_TIMEOUT = 30  # P18: seconds until text recognition is given up
+OCR_MISSING = ("Text recognition needs pyobjc-framework-Vision: pip install pyobjc-framework-Vision" if MAC else
+               "Text recognition needs tesseract: sudo apt install tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng")
 ID = Qt.ItemDataRole.UserRole
 SNIPPET, STAMP, BADGE = (Qt.ItemDataRole(Qt.ItemDataRole.UserRole + n) for n in (1, 2, 3))  # P12 row parts
 ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clipboard.svg")
@@ -411,6 +419,63 @@ def fill_placeholders(text, clipboard):
     return text
 
 
+class OcrMissing(Exception):
+    """P18: the OCR engine or a language pack is not installed."""
+
+
+def ocr_tesseract(png):
+    """P18 Linux: German and English text of a PNG image. The image goes in via stdin, nothing is written to disk."""
+    try:  # the process timeout only stops tesseract, the picker gives up after OCR_TIMEOUT already
+        run = subprocess.run(["tesseract", "stdin", "stdout", "-l", "deu+eng"], input=png, capture_output=True,
+                             timeout=OCR_TIMEOUT + 5)
+    except FileNotFoundError:
+        raise OcrMissing(OCR_MISSING) from None
+    error = run.stderr.decode("utf-8", "replace")
+    # without deu tesseract still reads with eng and exits 0, so the message counts, not the exit code
+    if "Failed loading language" in error or "Error opening data file" in error:
+        raise OcrMissing(OCR_MISSING)
+    if run.returncode:
+        raise RuntimeError(f"tesseract exit code {run.returncode}: {error.strip()[-300:]}")  # messages, no image text
+    return run.stdout.decode("utf-8", "replace")
+
+
+def ocr_vision(png):
+    """P18 macOS: German and English text of a PNG image with Apple's Vision framework, in memory only."""
+    try:
+        import objc
+        import Vision
+        from Foundation import NSData
+    except ImportError:
+        raise OcrMissing(OCR_MISSING) from None
+    with objc.autorelease_pool():  # runs in a worker thread, which has no pool of its own
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(
+            NSData.dataWithBytes_length_(png, len(png)), None)
+        request = Vision.VNRecognizeTextRequest.alloc().init()
+        request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+        request.setRecognitionLanguages_(["de-DE", "en-US"])
+        request.setUsesLanguageCorrection_(True)
+        ok, error = handler.performRequests_error_([request], None)
+        if not ok:
+            raise RuntimeError(f"Vision: {error}")
+        # shortcut: lines in Vision's order (top to bottom), columns side by side may interleave; sort by
+        # boundingBox if users report mixed-up columns
+        return "\n".join(str(found.topCandidates_(1)[0].string()) for found in request.results() or ()
+                         if found.topCandidates_(1))
+
+
+ocr_image = ocr_vision if MAC else ocr_tesseract
+
+
+def tidy_ocr(text):
+    """P18: keeps line breaks, no spaces at line ends, at most one blank line in a row, no blank lines around."""
+    lines = []
+    for line in text.replace("\f", "\n").splitlines():  # tesseract ends a page with a form feed
+        line = line.rstrip()
+        if line or (lines and lines[-1]):
+            lines.append(line)
+    return "\n".join(lines).rstrip()
+
+
 class Row(QStyledItemDelegate):
     """P12: draws an entry as a two-line card; P11: edits only its name (the row text is never edited)."""
     HEIGHT, ICON, RIGHT = 52, 32, 84  # pixels: row height, thumbnail, right column (time, star, Alt+n)
@@ -482,6 +547,7 @@ class Row(QStyledItemDelegate):
 
 class Window(QWidget):
     hotkey = pyqtSignal()  # Linux: emitted from the pynput thread, Qt queues it into the GUI thread
+    ocr_done = pyqtSignal(object, int, object)  # P18: job, item id, text or exception; from the OCR thread
 
     def __init__(self, db, settings, db_path=None):
         """db=None: open the encrypted history at db_path with the key from the system keyring (S6)."""
@@ -497,6 +563,7 @@ class Window(QWidget):
         self.paused = settings.value("paused", False, type=bool)
         self.load_settings()
         self.send_paste = None  # set by start_hotkey(); None = clipboard-only mode
+        self.ocr, self.ocr_job = ocr_image, None  # P18: engine (the selftest puts in a stub), running recognition
         self.listener = None  # Linux: the pynput hotkey thread
         self.db_arg = None  # --db of this start, passed on to the autostart entry
         self.setWindowTitle(f"Clipboard {VERSION}")
@@ -552,6 +619,7 @@ class Window(QWidget):
         for n in range(1, 10):  # P5; Qt maps Ctrl to Cmd on macOS, Alt is Option there
             QShortcut(QKeySequence(f"Alt+{n}"), self).activated.connect(lambda n=n: self.paste(self.list.item(n - 1)))
         self.hotkey.connect(self.popup)
+        self.ocr_done.connect(self.ocr_finished)
 
         QApplication.clipboard().dataChanged.connect(self.capture)
         if MAC:
@@ -617,6 +685,7 @@ class Window(QWidget):
         super().changeEvent(event)
 
     def hideEvent(self, event):
+        self.ocr_job = None  # P18: a result arriving after the picker closed is dropped
         if self.open_at == "last":  # P1: position and size for the next popup
             self.settings.setValue("geometry", self.saveGeometry())
             self.settings.sync()  # survives a kill or logout
@@ -761,9 +830,11 @@ class Window(QWidget):
         native = lambda keys: QKeySequence(keys).toString(QKeySequence.SequenceFormat.NativeText)
         actions = {menu.addAction("Paste"): self.paste,
                    menu.addAction("Paste as plain text"): lambda it: self.paste(it, plain=True)}
-        edit = menu.addAction("Edit and paste...\t" + native("Ctrl+E"))  # P17: text entries only
-        row = self.db.execute("SELECT text IS NOT NULL FROM items WHERE id=?", (item_id,)).fetchone()
-        edit.setEnabled(bool(row and row[0]))  # the entry may have been trimmed away meanwhile
+        # P17 for text, P18 for images; the entry may have been trimmed away meanwhile
+        row = self.db.execute("SELECT text IS NOT NULL, thumb IS NOT NULL FROM items WHERE id=?", (item_id,)).fetchone()
+        image = bool(row and not row[0] and row[1])
+        edit = menu.addAction(("Recognize text and paste..." if image else "Edit and paste...") + "\t" + native("Ctrl+E"))
+        edit.setEnabled(bool(row and (row[0] or row[1])))
         actions[edit] = self.edit_and_paste
         actions[menu.addAction("Unpin" if self.info[item_id][0] else "Pin")] = self.toggle_pin
         actions[menu.addAction("Rename...\tF2")] = self.start_rename
@@ -797,17 +868,64 @@ class Window(QWidget):
             self.refresh(select=saved)
 
     def edit_and_paste(self, item):
-        """P17: edits the text of an entry once and pastes it as plain text; the entry itself stays unchanged."""
-        if item is None:
+        """P17: edits the text of an entry once and pastes it as plain text; the entry itself stays unchanged.
+        P18: an image entry gets its text recognized first (in the background), then the same dialog opens."""
+        if item is None or self.ocr_job is not None:  # P18: no second dialog while a recognition runs
             return
         text = self.paste_text(item)
-        if text is None:
-            self.hint.setText("This entry has no text to edit.")
-            self.hint.show()
+        if text is not None:
+            edited = edit_dialog(self, text)
+            if edited is not None:  # no row object: a copy while the dialog was open rebuilt the list
+                self.paste(None, text=edited)
             return
-        edited = edit_dialog(self, text)
-        if edited is not None:
-            self.paste(item, text=edited)
+        png = bytes(load(self.db, item.data(ID)).data("image/png"))
+        if not png:
+            self.show_hint("This entry has no text to edit.")
+            return
+        self.ocr_job = job = (item.data(ID), time.monotonic())
+        self.show_hint("Recognizing text...")
+
+        def work():
+            try:
+                result = self.ocr(png)
+            except Exception as error:  # delivered to the GUI thread, handled there
+                result = error
+            self.ocr_done.emit(job, job[0], result)
+        threading.Thread(target=work, daemon=True).start()
+        # Vision cannot be stopped, so the picker gives up on its own; a late result finds another job and is dropped
+        QTimer.singleShot(int(OCR_TIMEOUT * 1000), lambda: self.ocr_finished(job, job[0], TimeoutError()))
+
+    def show_hint(self, text):
+        self.hint.setText(text)
+        self.hint.show()
+
+    def ocr_finished(self, job, item_id, result):
+        """P18: result of edit_and_paste's text recognition: dialog, or a hint. Never logs the text."""
+        if job is not self.ocr_job:  # picker closed, timed out or already done
+            return
+        self.ocr_job = None
+        seconds = time.monotonic() - job[1]
+        if isinstance(result, TimeoutError):
+            log.warning("Text recognition stopped after %g s", OCR_TIMEOUT)
+            self.show_hint(f"Text recognition took longer than {OCR_TIMEOUT} s and was stopped.")
+        elif isinstance(result, OcrMissing):
+            log.warning("Text recognition unavailable: engine or language pack missing")
+            self.show_hint(str(result))
+        elif isinstance(result, Exception):
+            log.error("Text recognition failed: %s", result)
+            self.show_hint("Text recognition failed (see clipboard.log).")
+        else:
+            text = tidy_ocr(result)
+            log.info("Text recognition done in %.1f s, %s", seconds, "text found" if text else "no text")
+            if not text:
+                self.show_hint("No text found in this image.")
+            elif QApplication.activeModalWidget():  # e.g. the settings dialog: no second dialog on top
+                self.show_hint("Text recognition finished while another dialog was open, press Ctrl+E again.")
+            else:
+                self.hint.hide()
+                edited = edit_dialog(self, text)
+                if edited is not None:
+                    self.paste(None, text=edited)
 
     def start_rename(self, item):
         """Opens the name editor in the row (Enter saves, Esc cancels). See NameEditor and rename()."""
@@ -896,8 +1014,9 @@ class Window(QWidget):
             log.exception("Restoring an entry failed")
 
     def paste(self, item, plain=False, text=None):
-        """Direct paste: entry (or the edited `text`) to the clipboard, give focus back, send the paste keystroke."""
-        if item is None:
+        """Direct paste: entry (or the edited `text`, then item may be None) to the clipboard, give focus back, send
+        the paste keystroke."""
+        if item is None and text is None:
             return
         if text is None and self.info.get(item.data(ID), (False, False))[1]:
             self.hint.setText("The files of this entry no longer exist, it cannot be pasted.")  # H4
@@ -1821,9 +1940,87 @@ def selftest(app):
     win.edit_and_paste(win.find(stamp))
     QTest.qWait(PASTE_DELAY_MS + 50)
     assert pasted == before and win.isVisible(), "Esc in the dialog pastes nothing"
+    # P18: Ctrl+E on an image recognizes its text in the background, then the same dialog opens (stub engines here)
+    global OCR_TIMEOUT
+    assert tidy_ocr("\n Line 1  \n\n\n\nLine 2 \nwrap-\nped\n\f\n") == " Line 1\n\nLine 2\nwrap-\nped", "OCR tidy-up"
     picture_id = db.execute("SELECT id FROM items WHERE thumb IS NOT NULL AND text IS NULL").fetchone()[0]
+    win.list.setCurrentRow(shown_ids().index(picture_id))
+    calls, gate = [], threading.Event()
+
+    def engine(result, wait=False):
+        def run(png):
+            calls.append(png[:8])
+            if wait:
+                gate.wait(5)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return run
+    def on_dialog(action, tries=60):  # the dialog opens once the background recognition is done
+        if app.activeModalWidget():
+            action()
+        elif tries:
+            QTimer.singleShot(50, lambda: on_dialog(action, tries - 1))
+    win.ocr = engine("Größe ändern  \n\n\nResize\n")
+    win.activateWindow()
+    assert QTest.qWaitForWindowActive(win, 1000)  # the dialog above had the focus
+    on_dialog(lambda: edit_once("recognized"))
+    key(Qt.Key.Key_E, Qt.KeyboardModifier.ControlModifier)
+    QTest.qWait(PASTE_DELAY_MS + 500)
+    assert calls[-1] == b"\x89PNG\r\n\x1a\n", "the engine gets the PNG of the entry"
+    assert edits[-1] == "Größe ändern\n\nResize", "the tidied text is offered for editing"
+    assert pasted[-1] == "recognized" and not win.isVisible() and win.ocr_job is None, "the edited text is pasted"
+    for result, expected in (("  \n\f", "No text found"), (OcrMissing(OCR_MISSING), OCR_MISSING),
+                             (RuntimeError("boom"), "failed")):
+        win.popup()
+        win.ocr = engine(result)
+        win.edit_and_paste(win.find(picture_id))
+        QTest.qWait(200)
+        assert app.activeModalWidget() is None and expected in win.hint.text(), f"hint for {expected}"
+    win.ocr = engine("late", wait=True)  # a second Ctrl+E while running is ignored, closing drops the result
+    before = (list(pasted), len(calls))
     win.edit_and_paste(win.find(picture_id))
-    assert not win.hint.isHidden() and "no text" in win.hint.text(), "an image has no text to edit"
+    win.edit_and_paste(win.find(picture_id))
+    assert "Recognizing" in win.hint.text() and win.isVisible(), "the picker stays open while recognizing"
+    win.hide()
+    gate.set()
+    QTest.qWait(200)
+    assert len(calls) == before[1] + 1 and pasted == before[0] and app.activeModalWidget() is None, "dropped"
+    win.popup()
+    gate.clear()
+    OCR_TIMEOUT = 0.2
+    win.ocr = engine("too late", wait=True)
+    win.edit_and_paste(win.find(picture_id))
+    QTest.qWait(400)
+    assert "longer than" in win.hint.text() and win.ocr_job is None, "timeout hint"
+    gate.set()
+    QTest.qWait(100)
+    assert app.activeModalWidget() is None, "a result after the timeout is dropped"
+    OCR_TIMEOUT = 30
+    win.ocr = ocr_image
+    real_run = subprocess.run  # without deu tesseract reads with eng only and exits 0: still the install hint
+    subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, b"text", b"Failed loading language 'deu'\n")
+    try:
+        ocr_tesseract(b"png")
+        raise AssertionError("a missing language must raise OcrMissing")
+    except OcrMissing:
+        pass
+    finally:
+        subprocess.run = real_run
+    # real recognition of a rendered image where the engine is installed (tesseract with deu+eng, Vision on macOS)
+    sample = QImage(560, 140, QImage.Format.Format_RGB32)
+    sample.fill(Qt.GlobalColor.white)
+    painter = QPainter(sample)
+    painter.setFont(QFont("DejaVu Sans" if not MAC else "Helvetica", 28))
+    painter.setPen(Qt.GlobalColor.black)
+    painter.drawText(QRect(20, 10, 520, 120), Qt.AlignmentFlag.AlignLeft, "Größe ändern\nResize")
+    painter.end()
+    try:
+        found = tidy_ocr(ocr_image(png_bytes(sample)))
+        assert "Größe" in found and "Resize" in found, f"real OCR found {found!r}"
+        print("selftest: real OCR ok")
+    except OcrMissing:
+        print("selftest: real OCR skipped (engine or language pack not installed)")
     win.hide()
     entries = count()
     win.clear_history()

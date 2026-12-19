@@ -21,8 +21,11 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_1.0.0_all.deb
+sudo apt install ./clipboard_1.1.0_all.deb
 ```
+
+apt also installs the recommended `tesseract-ocr` with German and English data
+for text recognition in images (unless recommends are switched off).
 
 Then start **Clipboard** from the menu or run `clipboard`. Updates: install the
 newer `.deb` the same way. Remove with `sudo apt remove clipboard` (your
@@ -115,9 +118,10 @@ open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEven
 - Python 3.9 or newer
 - PyQt6, cryptography and keyring, plus pynput on Linux and pyobjc on macOS
   - Debian 13: `sudo apt install python3-pyqt6 python3-pynput python3-cryptography python3-keyring libxcb-cursor0 qt6-svg-plugins`
-    (`qt6-svg-plugins` draws the icon `clipboard.svg`, keep it next to `clipboard.py`)
+    (`qt6-svg-plugins` draws the icon `clipboard.svg`, keep it next to `clipboard.py`).
+    Optional for text recognition in images: `sudo apt install tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng`
   - macOS (Homebrew Python refuses global pip installs, so use a virtual environment):
-    `python3 -m venv ~/.venvs/clipboard && ~/.venvs/clipboard/bin/pip install PyQt6 pyobjc-framework-Quartz cryptography keyring`,
+    `python3 -m venv ~/.venvs/clipboard && ~/.venvs/clipboard/bin/pip install PyQt6 pyobjc-framework-Quartz pyobjc-framework-Vision cryptography keyring`,
     then start with `~/.venvs/clipboard/bin/python clipboard.py`
 - macOS: allow **Accessibility** and **Input Monitoring** in System Settings >
   Privacy & Security for the program that starts Python (Terminal, iTerm, ...),
@@ -172,11 +176,11 @@ on All.
 | Alt+1 ... Alt+9 (Option on macOS)     | Pastes the entry at that position.                         |
 | Ctrl+P (Cmd+P on macOS)               | Pins or unpins the entry.                                  |
 | Ctrl+N (Cmd+N on macOS)               | New snippet (see Snippets).                                |
-| Ctrl+E (Cmd+E on macOS)               | Edit and paste: opens the text in a dialog; **Paste** or Ctrl+Enter pastes the edited text as plain text, Esc cancels. The entry itself stays unchanged. Text entries only. |
+| Ctrl+E (Cmd+E on macOS)               | Edit and paste: opens the text in a dialog; **Paste** or Ctrl+Enter pastes the edited text as plain text, Esc cancels. The entry itself stays unchanged. On an image entry: recognizes its text first (see Text recognition). |
 | Ctrl+Tab (also Ctrl on macOS)         | Next filter tab.                                           |
 | F2                                    | Renames the entry in its line: Enter saves, Esc cancels. Up to 100 characters, one line. An empty name shows the start of the content again. |
 | Delete                                | Deletes the entry. In the search field only when the cursor is at the end of the text. |
-| Right click                           | Menu: Paste, Paste as plain text, Edit and paste, Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete. |
+| Right click                           | Menu: Paste, Paste as plain text, Edit and paste (Recognize text and paste on images), Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete. |
 | Esc                                   | Empties the search if it has text, otherwise hides the picker. |
 | Click outside                         | Hides the picker. A click on its title bar (to move it) does not. |
 
@@ -189,6 +193,27 @@ A name only changes how the entry is shown; pasting always uses the copied
 content. Leaving the name field (arrow keys, Tab, a click elsewhere) also saves
 the name; only Esc discards it. Copying the same content again keeps the name. A name does not protect
 the entry from being removed when the history is full; pin it for that.
+
+### Text recognition
+
+Ctrl+E (Cmd+E) or **Recognize text and paste...** in the context menu on an
+image entry (a screenshot, a copied picture) reads its German and English text
+and opens it in the Edit and paste dialog: correct it, then **Paste** pastes it
+as plain text. Line breaks are kept, blank lines are reduced to one, hyphenated
+words are not joined.
+
+- Linux uses `tesseract` with the language data `deu` and `eng`. If it or a
+  language is missing, the picker shows the install command.
+- macOS uses Apple's Vision framework; nothing to install for the app.
+- It runs in the background ("Recognizing text..."), the picker stays usable.
+  It stops after 30 seconds. Closing the picker discards the result.
+- The image stays on this computer: tesseract gets it through a pipe, Vision in
+  memory. Nothing is written to disk, the recognized text is not stored with
+  the image, and the log gets only the duration. Pasting it creates a normal
+  history entry, like any copy.
+- Images only, not image files copied in the file manager and not PDFs. Images
+  are not recognized automatically when copied, so the search does not find
+  text in pictures.
 
 ### Snippets
 
@@ -372,7 +397,7 @@ git push origin v1.0.0
 
 Watch the run under **Actions** on GitHub. Both scripts also work locally and
 write to `dist/` (the macOS one needs `pip install PyQt6
-pyobjc-framework-Quartz cryptography keyring pyinstaller pillow`). The macOS app gets an ad-hoc signature
+pyobjc-framework-Quartz pyobjc-framework-Vision cryptography keyring pyinstaller pillow`). The macOS app gets an ad-hoc signature
 only; signing with a Developer ID and notarizing needs an Apple developer
 account.
 

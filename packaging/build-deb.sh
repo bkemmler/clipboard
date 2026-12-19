@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# build-deb.sh 1.2.0 - builds clipboard_<version>_all.deb from clipboard.py (version read from the script).
+# build-deb.sh 1.3.0 - builds clipboard_<version>_all.deb from clipboard.py (version read from the script).
 # Usage: packaging/build-deb.sh [OUTPUT_DIR]   (default: dist)
 # Changelog:
+#   1.3.0 2026-12-20  Recommends tesseract-ocr with German and English data (text recognition in images, P18).
 #   1.2.0 2026-12-18  Depends on python3-cryptography and python3-keyring (encrypted history, key in the keyring).
 #   1.1.0 2026-12-18  Own icon (clipboard.svg) for the app and the menu entry, needs Qt's SVG support.
 #   1.0.0 2026-12-17  First version: script, launcher, menu entry, license; uses the Debian Python/Qt packages.
@@ -30,6 +31,7 @@ Architecture: all
 Section: utils
 Priority: optional
 Depends: python3 (>= 3.9), python3-pyqt6, python3-pynput, python3-cryptography, python3-keyring, libxcb-cursor0, qt6-svg-plugins
+Recommends: tesseract-ocr, tesseract-ocr-deu, tesseract-ocr-eng
 Maintainer: bkemmler <bkemmler@users.noreply.github.com>
 Homepage: https://github.com/bkemmler/clipboard
 Description: Clipboard history with a global hotkey

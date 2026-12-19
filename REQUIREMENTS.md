@@ -1,7 +1,8 @@
 # Clipboard - Requirements Specification
 
-Version 2.0, 2026-12-19. Status: agreed. Implementation status as of
-Clipboard 1.0.0. New in 2.0: S1 can be switched off, P1 can open at the last
+Version 2.1, 2026-12-20. Status: agreed. Implementation status as of
+Clipboard 1.1.0. New in 2.1: text recognition in images (P18), new wish W10.
+New in 2.0: S1 can be switched off, P1 can open at the last
 position, snippet placeholders (P15), filter tabs (P16), edit and paste (P17,
 was wish W6), new wish W9. New in 1.6: clearing the search (P14; P2 adjusted for Esc).
 New in 1.5: snippets (P13, was wish W5), new wish W8.
@@ -95,7 +96,8 @@ line; accepted by the author.
 | P14 | Clearing the search: a ✕ button at the right of the search field, shown only while it has text, empties it. Esc empties the search if it has text, wherever the focus is in the picker; on an empty search Esc closes the picker. After clearing, the full list shows, the top entry is selected and typing goes to the search. Esc while renaming and in dialogs keeps its meaning (cancel). | Type a search, click ✕: full list, top entry selected, typing works. Type again, press Esc: same, the picker stays open; Esc again closes it. | 🟡 ⬜ |
 | P15 | Snippet placeholders: when a snippet is pasted, `{date}` becomes the date (2026-12-19), `{time}` the time (14:05) and `{clipboard}` the text currently on the clipboard (empty without text). Other text in braces stays unchanged. The stored snippet and the preview keep the placeholders. Normal entries are pasted unchanged. | Create the snippet "On {date} at {time}: {clipboard} {x}", copy a word, paste the snippet; date, time and the word arrive, `{x}` stays. | 🟡 ⬜ |
 | P16 | Filter tabs below the search: All, Pinned (includes snippets), Snippets, Images. The filter combines with the search; Alt+1 to 9 count the visible entries. Ctrl+Tab (physical Ctrl on macOS) selects the next filter. Each popup starts with All. | Choose Snippets: only snippets show; type a search: both apply; Ctrl+Tab moves to the next tab; reopen the picker: All is selected. | 🟡 ⬜ |
-| P17 | Edit and paste (Ctrl/Cmd+E and context menu): a dialog shows the text of the entry (a snippet with its placeholders filled in); Paste or Ctrl/Cmd+Enter pastes the edited text as plain text, Esc cancels. The entry stays unchanged. Entries without text: the menu item is greyed out, the shortcut shows a hint. | Ctrl+E on a text entry, change a word, Paste: the edited text arrives, the entry in the list is unchanged. Ctrl+E on an image: a hint, no dialog. | 🟡 ⬜ |
+| P17 | Edit and paste (Ctrl/Cmd+E and context menu): a dialog shows the text of the entry (a snippet with its placeholders filled in); Paste or Ctrl/Cmd+Enter pastes the edited text as plain text, Esc cancels. The entry stays unchanged. Entries without text: the menu item is greyed out, the shortcut shows a hint (images: see P18). | Ctrl+E on a text entry, change a word, Paste: the edited text arrives, the entry in the list is unchanged. | 🟡 ⬜ |
+| P18 | Text recognition in images (since 2.1): Ctrl/Cmd+E or "Recognize text and paste..." (context menu, instead of "Edit and paste...") on an image entry recognizes German and English text together and opens it in the P17 dialog. Linux: tesseract (`deu+eng`), recommended by the Debian package; macOS: Apple Vision. Runs in the background with the hint "Recognizing text...", the picker stays usable; a second Ctrl+E meanwhile is ignored, closing the picker discards the result, after 30 s it stops with a hint. No text: hint "No text found in this image.", no dialog. Missing tesseract or language data: hint with the apt command, the menu item stays enabled. Line breaks kept, several blank lines become one, trailing blanks removed, hyphenated words not joined. The image goes to tesseract via a pipe (Vision: in memory), nothing on disk; the text is not stored with the image (pasting it creates a normal history entry), the log has the duration only. Images only, not file references or PDFs. | Copy a screenshot with German and English text, Ctrl+E: the text appears in the dialog, correct a word, Paste: it arrives as plain text. Uninstall tesseract-ocr-deu: Ctrl+E shows the install hint. | 🟡 ⬜ |
 
 Note P1: the hotkey is configurable on Linux; on macOS it is fixed to
 Cmd+Shift+V in version 0.11.0.
@@ -118,10 +120,16 @@ snippets, import and export (W8).
 Note P1 (last position), P15 to P17 and S1 (switch): covered by the self-test
 (settings dialog, geometry restored and off-screen fallback, placeholders and
 their edge cases, filter with search and Ctrl+Tab, edit dialog with paste,
-cancel and the hint for images). Not covered: the greyed-out menu item of P17
+cancel). Not covered: the greyed-out menu item of P17
 (the menu blocks offscreen). Not yet tried on the desktop or on macOS. Pasting
 a filled-in snippet or an edited text creates a new history entry, like any
 copy.
+Note P18: the self-test covers the tidy-up, the dialog, the hints (no text,
+engine missing, German data missing, error, timeout), the ignored second Ctrl+E and the discarded
+result, with stub engines, plus real recognition of a rendered "Größe ändern /
+Resize" image with tesseract on Debian (passes) and with Vision in the macOS CI
+run. Not covered: the context menu label (the menu blocks offscreen). Not yet
+tried on the desktop or on macOS.
 
 ### 4.4 Protection of sensitive content
 
@@ -181,6 +189,7 @@ not tested on a Mac yet).
 | W7  | Detect terminals on Linux and send Ctrl+Shift+V automatically. |
 | W8  | Import and export of snippets (e.g. a text or JSON file). |
 | W9  | Delete unpinned entries automatically after N days (configurable, off by default). |
+| W10 | Recognize the text of images automatically when copied and store it (encrypted), so the search finds text in pictures. |
 
 ## 6. Known limits accepted for version 1
 

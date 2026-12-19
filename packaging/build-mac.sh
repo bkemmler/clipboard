@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# build-mac.sh 1.2.0 - builds Clipboard.app and Clipboard-<version>.dmg on macOS (ad-hoc signed, not notarized).
+# build-mac.sh 1.3.0 - builds Clipboard.app and Clipboard-<version>.dmg on macOS (ad-hoc signed, not notarized).
 # Usage: packaging/build-mac.sh [OUTPUT_DIR]   (default: dist)
-# Needs: Python with PyQt6, pyobjc-framework-Quartz, cryptography, keyring, pyinstaller and pillow
-#        (pip; pillow turns the icon into .icns).
+# Needs: Python with PyQt6, pyobjc-framework-Quartz, pyobjc-framework-Vision, cryptography, keyring, pyinstaller
+#        and pillow (pip; pillow turns the icon into .icns).
 # Changelog:
+#   1.3.0 2026-12-20  Bundles the Vision framework bindings (text recognition in images, P18); clipboard.py imports
+#                     them only when used, so they are named explicitly.
 #   1.2.0 2026-12-18  Bundles cryptography and keyring (encrypted history); the keyring backends are found
 #                     through package metadata, so both are collected explicitly.
 #   1.1.0 2026-12-18  Own app icon from clipboard.svg, the SVG is bundled for the tray and window icon.
@@ -25,7 +27,7 @@ pixmap = QIcon(sys.argv[1]).pixmap(1024, 1024); sys.exit(0 if not pixmap.isNull(
 python3 -m PyInstaller --noconfirm --windowed --name Clipboard \
     --osx-bundle-identifier io.github.bkemmler.clipboard \
     --icon "$work/clipboard.png" --add-data "$root/clipboard.svg:." \
-    --collect-submodules keyring.backends --copy-metadata keyring \
+    --collect-submodules keyring.backends --copy-metadata keyring --hidden-import Vision \
     --distpath "$work/dist" --workpath "$work/build" --specpath "$work" "$root/clipboard.py"
 app="$work/dist/Clipboard.app"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
