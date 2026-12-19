@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS).
 
-Version: 0.16.0
+Version: 0.17.0
 Changelog:
+  0.17.0 2026-12-19  Clear the search (P14): ✕ button in the search field; Esc first empties the search, then
+                     closes the picker.
   0.16.0 2026-12-18  Snippets (P13): "New snippet..." (tray, context menu, Ctrl/Cmd+N) stores typed plain
                      text as a pinned entry with its own icon; "Edit snippet..." changes it. The same text
                      as an existing entry turns that entry into the snippet (plain text only). New column
@@ -87,9 +89,9 @@ from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QLabel,
                              QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QSpinBox,
                              QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
-                             QSystemTrayIcon, QVBoxLayout, QWidget)
+                             QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -476,6 +478,7 @@ class Window(QWidget):
         self.setWindowTitle(f"Clipboard {VERSION}")
         self.resize(820, 580)  # about 9 rows (P12)
         self.search = QLineEdit(placeholderText="Search...", objectName="search")  # styled, see STYLE
+        self.search.setClearButtonEnabled(True)  # P14: the ✕ shows while there is text
         self.list = QListWidget(uniformItemSizes=True)  # O6: 500 rows of mixed fonts took ~0.3 s to measure
         self.list.setIconSize(QSize(Row.ICON, Row.ICON))
         self.list.setSpacing(1)
@@ -501,13 +504,15 @@ class Window(QWidget):
         layout.addWidget(self.hint)
 
         self.search.textChanged.connect(self.refresh)
+        # P14: the ✕ takes no focus; after it emptied the search, typing goes there even if the list had the focus
+        self.search.textEdited.connect(lambda text: text or self.search.setFocus())
         self.search.installEventFilter(self)
         self.list.installEventFilter(self)
         # No single-click restore: it reorders the list, so the second click of a double-click hit another row.
         self.list.itemActivated.connect(self.paste)  # double-click (Enter is handled in eventFilter)
         self.list.currentItemChanged.connect(self.show_preview)
         self.list.customContextMenuRequested.connect(self.context_menu)
-        QShortcut(QKeySequence("Esc"), self).activated.connect(self.hide)
+        QShortcut(QKeySequence("Esc"), self).activated.connect(self.escape)
         QShortcut(QKeySequence("Ctrl+P"), self).activated.connect(lambda: self.toggle_pin(self.list.currentItem()))
         QShortcut(QKeySequence("F2"), self).activated.connect(lambda: self.start_rename(self.list.currentItem()))
         QShortcut(QKeySequence("Ctrl+N"), self).activated.connect(lambda: self.edit_snippet(None))  # P13
@@ -557,6 +562,14 @@ class Window(QWidget):
             self.delete(self.list.currentItem())
             return True
         return False
+
+    def escape(self):
+        """P14: Esc first empties the search (full list, top entry selected), then closes the picker."""
+        if self.search.text():
+            self.search.clear()  # textChanged refreshes the list
+            self.search.setFocus()
+        else:
+            self.hide()
 
     def changeEvent(self, event):
         # P2: a click outside closes the picker (menus and dialogs of this app do not count)
@@ -1276,6 +1289,24 @@ def selftest(app):
     key(Qt.Key.Key_Delete)
     assert count() == 3 and win.search.text() == "", "Delete on selected search text must only edit the search"
 
+    # P14: the ✕ in the search field and the first Esc empty the search, Esc on an empty search closes
+    assert QTest.qWaitForWindowActive(win, 1000)
+    win.search.setText("o")
+    win.list.setCurrentRow(win.list.count() - 1)
+    shown = lambda: [b for b in win.search.findChildren(QToolButton) if b.isVisible()]  # Qt's own ✕ button
+    assert len(shown()) == 1, "the ✕ shows while the search has text"
+    QTest.mouseClick(shown()[0], Qt.MouseButton.LeftButton)
+    assert win.search.text() == "" and win.list.count() == count() and win.list.currentRow() == 0
+    QTest.qWait(300)  # the ✕ fades out
+    assert not shown(), "no ✕ on an empty search"
+    win.search.setText("o")
+    QTest.keyClick(win.list, Qt.Key.Key_Escape)  # Esc works from the list too
+    # shortcut: offscreen Qt reports no focus widget, so "focus back in the search" is checked on the desktop only
+    assert win.isVisible() and win.search.text() == "", "first Esc empties the search"
+    assert win.list.count() == count() and win.list.currentRow() == 0, "full list, top entry selected"
+    key(Qt.Key.Key_Escape)
+    assert not win.isVisible(), "Esc on an empty search closes the picker"
+
     # Re-copy of known text adds formats it did not have (plain first, then rich from a browser)
     copy(text_md("total"))
     rich = QMimeData()
@@ -1378,6 +1409,7 @@ def selftest(app):
     assert not win.renaming() and win.list.viewport().findChild(QLineEdit) is None, "Enter must close the editor"
     edit_name("other", Qt.Key.Key_Escape, meanwhile=lambda: copy(text_md("copied while renaming")))
     assert name_of() == "My name" and win.isVisible(), "Esc must cancel the edit, not close the window"
+    assert win.search.text() == "named content", "Esc while renaming must not clear the search (P14)"
     win.search.setText("copied while")
     assert win.list.count() == 1, "the copy made while renaming must be stored"
     win.search.setText("my nam")

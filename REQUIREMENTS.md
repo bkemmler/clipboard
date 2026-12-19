@@ -1,7 +1,8 @@
 # Clipboard - Requirements Specification
 
-Version 1.5, 2026-12-18. Status: agreed. Implementation status as of
-Clipboard 0.16.0. New in 1.5: snippets (P13, was wish W5), new wish W8.
+Version 1.6, 2026-12-19. Status: agreed. Implementation status as of
+Clipboard 0.17.0. New in 1.6: clearing the search (P14; P2 adjusted for Esc).
+New in 1.5: snippets (P13, was wish W5), new wish W8.
 New in 1.4: encrypted history (S6, was wish W4).
 New in 1.3: renaming entries (P11) and a modern look (P12).
 
@@ -77,7 +78,7 @@ line; accepted by the author.
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
 | P1  | A global hotkey opens the picker at the mouse position. Default: Super+V on Linux and Windows, Cmd+Shift+V on macOS. Configurable. | Press the hotkey while another application is active; the picker appears at the mouse pointer. | ✅ ⬜ |
-| P2  | The picker is fully usable by keyboard: typing filters immediately, arrow keys select, Esc or a click outside closes. | Operate the picker without touching the mouse. | ✅ ⬜ |
+| P2  | The picker is fully usable by keyboard: typing filters immediately, arrow keys select, Esc (on an empty search, see P14) or a click outside closes. | Operate the picker without touching the mouse. | ✅ ⬜ |
 | P3  | Enter performs a direct paste of the selected entry into the previously active application. | With a text editor active: hotkey, select, Enter; the text appears in the editor. | ✅ ⬜ |
 | P4  | Shift+Enter pastes the entry as plain text without formatting. | Paste a formatted entry into a word processor with Shift+Enter; no formatting arrives. | ✅ ⬜ |
 | P5  | Alt+1 to Alt+9 directly paste the entry at that position. | Alt+2 pastes the second visible entry. | ✅ ⬜ |
@@ -89,6 +90,7 @@ line; accepted by the author.
 | P11 | An entry can be renamed with F2 or the context menu, inline in its line: Enter saves, Esc cancels. The name has at most 100 characters on one line, surrounding blanks are removed; an empty name restores the automatic text. The name replaces the start of the text in the list (bold); the preview still shows the content. Pasting always uses the content. The search finds name and content. Copying the same content again keeps the name. A name does not protect from removal (pinning does). Databases of older versions are upgraded. | Rename an entry, paste it (the content arrives), search for the name, copy the content again (the name stays), clear the name (the text returns), restart (the name stays). | 🟡 ⬜ |
 | P12 | Modern look (since 0.14.0): follows the system light/dark setting and accent colour; rounded, clean styling; two-line rows (bold name or first line, grey snippet or image size or path below, thumbnail or type icon left, time, ★ and Alt+1 to 9 right), 8 to 10 rows visible; own application icon for tray, Debian menu and macOS app. The window frame stays. | Visual check in light and dark mode on both platforms; O6 still met; keyboard operation and pasting unchanged. | 🟡 ⬜ |
 | P13 | Snippets: "New snippet..." (tray menu, context menu, Ctrl+N or Cmd+N in the picker) opens a dialog with an optional name (rules of P11) and a required plain text, several lines allowed; Save or Ctrl/Cmd+Enter stores, Esc cancels, an empty text is refused with a message. A snippet is a pinned entry, shown with a bold name and its own icon, found by the search and pasted like any entry. The same text as an existing entry turns that entry into the snippet (no duplicate; an empty name keeps its name). A snippet holds plain text only; other formats of such an entry are dropped. "Edit snippet..." (context menu, snippets only) changes name and text; a text another entry already has is refused; changing only the name keeps the text unchanged. Unpin, delete and clear history work as for other entries. | Create a snippet, restart, find it with the search and paste it with Enter; edit it, the new text is pasted; create one with the text of an existing entry, no duplicate appears. | 🟡 ⬜ |
+| P14 | Clearing the search: a ✕ button at the right of the search field, shown only while it has text, empties it. Esc empties the search if it has text, wherever the focus is in the picker; on an empty search Esc closes the picker. After clearing, the full list shows, the top entry is selected and typing goes to the search. Esc while renaming and in dialogs keeps its meaning (cancel). | Type a search, click ✕: full list, top entry selected, typing works. Type again, press Esc: same, the picker stays open; Esc again closes it. | 🟡 ⬜ |
 
 Note P1: the hotkey is configurable on Linux; on macOS it is fixed to
 Cmd+Shift+V in version 0.11.0.
@@ -99,6 +101,9 @@ checked as offscreen screenshots, O6 measured offscreen at 0.04 to 0.06 s with
 500 entries. Not yet seen on the X11 desktop or on macOS.
 Not part of P11 and P12: editing the content (W6), a frameless window, a
 compact view, pinning named entries automatically.
+Note P14: the self-test clicks the ✕ and presses Esc from the search and the
+list; the focus returning to the search cannot be checked offscreen and is
+open for the desktop check.
 Note P13: covered by the self-test (dialog, Ctrl+N, no duplicate, edit,
 refusals, clear history); not yet tried on the desktop or on macOS. Accepted
 limit: text pasted into the dialog that the editor alters (non-breaking

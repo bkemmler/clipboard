@@ -1,7 +1,8 @@
 # Clipboard
 
-Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.16.0
-(milestone 3, operation, plus packages, encrypted history and snippets; see `REQUIREMENTS.md`).
+Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.17.0
+(milestone 3, operation, plus packages, encrypted history, snippets and a clearable search; see
+`REQUIREMENTS.md`).
 
 ## Purpose
 
@@ -18,7 +19,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_0.16.0_all.deb
+sudo apt install ./clipboard_0.17.0_all.deb
 ```
 
 Then start **Clipboard** from the menu or run `clipboard`. Updates: install the
@@ -91,6 +92,7 @@ selected entry: full text, the image, the file paths, and the stored formats.
 |---------------------------------------|------------------------------------------------------------|
 | Super+V (Linux), Cmd+Shift+V (macOS)  | Opens the picker at the mouse pointer with an empty search. |
 | Typing                                | Filters the list by text and by name.                      |
+| ✕ in the search field                 | Empties the search: full list, top entry selected. Shown only while there is text. |
 | Up / Down / Page Up / Page Down       | Selects an entry (also while typing in the search).       |
 | Enter, double-click                   | Pastes the entry into the previously active app.           |
 | Shift+Enter                           | Pastes the entry as plain text (without formatting).       |
@@ -100,7 +102,8 @@ selected entry: full text, the image, the file paths, and the stored formats.
 | F2                                    | Renames the entry in its line: Enter saves, Esc cancels. Up to 100 characters, one line. An empty name shows the start of the content again. |
 | Delete                                | Deletes the entry. In the search field only when the cursor is at the end of the text. |
 | Right click                           | Menu: Paste, Paste as plain text, Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete. |
-| Esc, click outside                    | Hides the picker.                                          |
+| Esc                                   | Empties the search if it has text, otherwise hides the picker. |
+| Click outside                         | Hides the picker.                                          |
 
 Pasting sends Ctrl+V (Linux) or Cmd+V (macOS). Linux terminals need
 Ctrl+Shift+V: there the entry is on the clipboard and you press that yourself.
@@ -278,8 +281,8 @@ attaches both to a new GitHub release. The tag must match `VERSION` in
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v0.16.0
-git push origin v0.16.0
+git tag v0.17.0
+git push origin v0.17.0
 ```
 
 Watch the run under **Actions** on GitHub. Both scripts also work locally and
