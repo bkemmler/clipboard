@@ -40,9 +40,75 @@ history and settings stay in your home folder).
    Settings > Privacy & Security, then quit Clipboard from the tray and start
    it again.
 4. After each update macOS treats the app as new: remove Clipboard from both
-   lists with the minus button and allow it again. At the first start after an
+   lists with the minus button and allow it again (if that is not enough, see
+   the next section). At the first start after an
    update macOS also asks whether Clipboard may use its key in the Keychain:
    enter your login password and click **Always Allow** (see Encryption).
+
+### macOS: "Direct paste is off" after allowing the permissions
+
+If the picker still shows "Direct paste is off" and Cmd+Shift+V does nothing,
+the log has the line `Global hotkey <cmd>+<shift>+v unavailable`:
+
+```bash
+tail -n 3 ~/Library/Application\ Support/Clipboard/clipboard.log
+```
+
+Common causes: the Accessibility entry still belongs to an older build (the
+switch looks on but no longer applies, because the app is only ad-hoc signed),
+or the app still carries the download quarantine and macOS runs it from a
+hidden copy, for which the permissions do not count. These commands show the
+state:
+
+```bash
+xattr -l /Applications/Clipboard.app
+```
+
+```bash
+codesign -dv /Applications/Clipboard.app
+```
+
+```bash
+ps -axo command | grep -i '[C]lipboard'
+```
+
+`xattr` should list no `com.apple.quarantine`, `codesign` should show
+`Identifier=io.github.bkemmler.clipboard`, and `ps` should show the app running
+from `/Applications/Clipboard.app/Contents/MacOS/Clipboard`.
+
+Fix (resets all permissions of Clipboard):
+
+1. Quit Clipboard from the tray icon (**Quit**, closing the window is not
+   enough).
+2. In System Settings > Privacy & Security > **Accessibility** and
+   **Input Monitoring**, select Clipboard and remove it with the minus button.
+   Accessibility is the first item of the list; scroll up if you do not see it.
+3. Reset the permissions and remove the quarantine:
+
+   ```bash
+   tccutil reset All io.github.bkemmler.clipboard
+   ```
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Clipboard.app
+   ```
+
+4. Start Clipboard from **Applications**. macOS now asks for Accessibility and
+   Input Monitoring; allow both. If it does not ask, add
+   `/Applications/Clipboard.app` with the plus button on both pages and switch
+   it on.
+5. Quit Clipboard again and start it. The log now shows
+   `Global hotkey <cmd>+<shift>+v active`.
+
+The two settings pages open directly with:
+
+```bash
+open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+```
+
+```bash
+open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+```
 
 ## Requirements (running from source)
 
