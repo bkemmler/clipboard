@@ -1,7 +1,9 @@
 # Clipboard - Requirements Specification
 
-Version 1.6, 2026-12-19. Status: agreed. Implementation status as of
-Clipboard 0.18.0. New in 1.6: clearing the search (P14; P2 adjusted for Esc).
+Version 2.0, 2026-12-19. Status: agreed. Implementation status as of
+Clipboard 1.0.0. New in 2.0: S1 can be switched off, P1 can open at the last
+position, snippet placeholders (P15), filter tabs (P16), edit and paste (P17,
+was wish W6), new wish W9. New in 1.6: clearing the search (P14; P2 adjusted for Esc).
 New in 1.5: snippets (P13, was wish W5), new wish W8.
 New in 1.4: encrypted history (S6, was wish W4).
 New in 1.3: renaming entries (P11) and a modern look (P12).
@@ -77,7 +79,7 @@ line; accepted by the author.
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| P1  | A global hotkey opens the picker at the mouse position. Default: Super+V on Linux and Windows, Cmd+Shift+V on macOS. Configurable. | Press the hotkey while another application is active; the picker appears at the mouse pointer. | ✅ ⬜ |
+| P1  | A global hotkey opens the picker at the mouse position. Default: Super+V on Linux and Windows, Cmd+Shift+V on macOS. Configurable. Since 2.0 the setting "Open at" offers "last position": the picker opens where it was closed, with its size; a spot on no screen falls back to the mouse pointer. | Press the hotkey while another application is active; the picker appears at the mouse pointer. With "last position": move and resize the picker, close it, open it again; it is in the same place and size. | ✅ ⬜ (last position 🟡) |
 | P2  | The picker is fully usable by keyboard: typing filters immediately, arrow keys select, Esc (on an empty search, see P14) or a click outside closes; a click on its title bar (to move it) does not. | Operate the picker without touching the mouse. | ✅ ⬜ |
 | P3  | Enter performs a direct paste of the selected entry into the previously active application. | With a text editor active: hotkey, select, Enter; the text appears in the editor. | ✅ ⬜ |
 | P4  | Shift+Enter pastes the entry as plain text without formatting. | Paste a formatted entry into a word processor with Shift+Enter; no formatting arrives. | ✅ ⬜ |
@@ -91,6 +93,9 @@ line; accepted by the author.
 | P12 | Modern look (since 0.14.0): follows the system light/dark setting and accent colour; rounded, clean styling; two-line rows (bold name or first line, grey snippet or image size or path below, thumbnail or type icon left, time, ★ and Alt+1 to 9 right), 8 to 10 rows visible; own application icon for tray, Debian menu and macOS app. The window frame stays. | Visual check in light and dark mode on both platforms; O6 still met; keyboard operation and pasting unchanged. | 🟡 ⬜ |
 | P13 | Snippets: "New snippet..." (tray menu, context menu, Ctrl+N or Cmd+N in the picker) opens a dialog with an optional name (rules of P11) and a required plain text, several lines allowed; Save or Ctrl/Cmd+Enter stores, Esc cancels, an empty text is refused with a message. A snippet is a pinned entry, shown with a bold name and its own icon, found by the search and pasted like any entry. The same text as an existing entry turns that entry into the snippet (no duplicate; an empty name keeps its name). A snippet holds plain text only; other formats of such an entry are dropped. "Edit snippet..." (context menu, snippets only) changes name and text; a text another entry already has is refused; changing only the name keeps the text unchanged. Unpin, delete and clear history work as for other entries. | Create a snippet, restart, find it with the search and paste it with Enter; edit it, the new text is pasted; create one with the text of an existing entry, no duplicate appears. | 🟡 ⬜ |
 | P14 | Clearing the search: a ✕ button at the right of the search field, shown only while it has text, empties it. Esc empties the search if it has text, wherever the focus is in the picker; on an empty search Esc closes the picker. After clearing, the full list shows, the top entry is selected and typing goes to the search. Esc while renaming and in dialogs keeps its meaning (cancel). | Type a search, click ✕: full list, top entry selected, typing works. Type again, press Esc: same, the picker stays open; Esc again closes it. | 🟡 ⬜ |
+| P15 | Snippet placeholders: when a snippet is pasted, `{date}` becomes the date (2026-12-19), `{time}` the time (14:05) and `{clipboard}` the text currently on the clipboard (empty without text). Other text in braces stays unchanged. The stored snippet and the preview keep the placeholders. Normal entries are pasted unchanged. | Create the snippet "On {date} at {time}: {clipboard} {x}", copy a word, paste the snippet; date, time and the word arrive, `{x}` stays. | 🟡 ⬜ |
+| P16 | Filter tabs below the search: All, Pinned (includes snippets), Snippets, Images. The filter combines with the search; Alt+1 to 9 count the visible entries. Ctrl+Tab (physical Ctrl on macOS) selects the next filter. Each popup starts with All. | Choose Snippets: only snippets show; type a search: both apply; Ctrl+Tab moves to the next tab; reopen the picker: All is selected. | 🟡 ⬜ |
+| P17 | Edit and paste (Ctrl/Cmd+E and context menu): a dialog shows the text of the entry (a snippet with its placeholders filled in); Paste or Ctrl/Cmd+Enter pastes the edited text as plain text, Esc cancels. The entry stays unchanged. Entries without text: the menu item is greyed out, the shortcut shows a hint. | Ctrl+E on a text entry, change a word, Paste: the edited text arrives, the entry in the list is unchanged. Ctrl+E on an image: a hint, no dialog. | 🟡 ⬜ |
 
 Note P1: the hotkey is configurable on Linux; on macOS it is fixed to
 Cmd+Shift+V in version 0.11.0.
@@ -99,7 +104,7 @@ Note P11: covered by the self-test; the manual check on the desktop is open.
 Note P12: self-test checks the row parts and the drawing; light and dark were
 checked as offscreen screenshots, O6 measured offscreen at 0.04 to 0.06 s with
 500 entries. Not yet seen on the X11 desktop or on macOS.
-Not part of P11 and P12: editing the content (W6), a frameless window, a
+Not part of P11 and P12: editing the stored content, a frameless window, a
 compact view, pinning named entries automatically.
 Note P14: the self-test clicks the ✕ and presses Esc from the search and the
 list; the focus returning to the search cannot be checked offscreen and is
@@ -108,14 +113,21 @@ Note P13: covered by the self-test (dialog, Ctrl+N, no duplicate, edit,
 refusals, clear history); not yet tried on the desktop or on macOS. Accepted
 limit: text pasted into the dialog that the editor alters (non-breaking
 spaces, \r\n) creates a second entry instead of converting the copied one. Not part
-of P13: abbreviations that expand while typing, placeholders, formatted text
-or images in snippets, import and export (W8), editing copied entries (W6).
+of P13: abbreviations that expand while typing, formatted text or images in
+snippets, import and export (W8).
+Note P1 (last position), P15 to P17 and S1 (switch): covered by the self-test
+(settings dialog, geometry restored and off-screen fallback, placeholders and
+their edge cases, filter with search and Ctrl+Tab, edit dialog with paste,
+cancel and the hint for images). Not covered: the greyed-out menu item of P17
+(the menu blocks offscreen). Not yet tried on the desktop or on macOS. Pasting
+a filled-in snippet or an edited text creates a new history entry, like any
+copy.
 
 ### 4.4 Protection of sensitive content
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| S1  | Content marked as secret by a password manager is not stored. | Copy a password from KeePassXC (Linux) and from a macOS password manager; no entry is created. | ✅ ⬜ |
+| S1  | Content marked as secret by a password manager is not stored (log line without content). Since 2.0 the setting "Skip passwords from password managers" (on by default) can switch this off. | Copy a password from KeePassXC (Linux) and from a macOS password manager; no entry is created. Switch the setting off: the password is recorded; on again: it is not. | ✅ ⬜ (switch 🟡) |
 | S2  | A pause switch in the tray menu stops recording. The tray icon shows the paused state. The pause lasts until resumed manually, including across restarts. | Pause, copy text, restart; nothing was recorded and the application is still paused. | ✅ ⬜ |
 | S3  | "Clear history" in the tray menu asks for confirmation once and removes all unpinned entries. | Clear; only pinned entries remain. | ✅ ⬜ |
 | S4  | Deleted data is physically removed from the database file, not only hidden. | Copy a unique marker string, delete the entry, search the database file for the string; it is not found. | ✅ ⬜ |
@@ -126,7 +138,7 @@ or images in snippets, import and export (W8), editing copied entries (W6).
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| O1  | A settings dialog, opened from the tray menu, sets history size, size limit per entry, hotkey and autostart. Settings are stored in a configuration file in the user's folder. | Change each setting, restart; the values are kept and effective. | ✅ ⬜ |
+| O1  | A settings dialog, opened from the tray menu, sets history size, size limit per entry, hotkey, autostart, skipping passwords (S1) and where the picker opens (P1). Settings are stored in a configuration file in the user's folder. | Change each setting, restart; the values are kept and effective. | ✅ ⬜ |
 | O2  | Autostart at login can be switched on and off; the application creates and removes the autostart entry itself. | Enable, log out and in; the application is running. Disable; it is not. | 🟡 ⬜ |
 | O3  | Only one instance runs. Starting a second one opens the window of the running instance. | Start twice; one tray icon, the window comes to the front. | ✅ ⬜ |
 | O4  | The log file records start, stop, errors and skipped content, never copied content. Its size is limited by rotation. | Inspect the log after a test session; no copied text is present. | ✅ ⬜ |
@@ -165,9 +177,10 @@ not tested on a Mac yet).
 | W3  | Exclude selected applications from recording. |
 | W4  | Moved to S6 in 1.4. |
 | W5  | Moved to P13 in 1.5. |
-| W6  | Edit an entry before pasting. |
+| W6  | Moved to P17 in 2.0. |
 | W7  | Detect terminals on Linux and send Ctrl+Shift+V automatically. |
 | W8  | Import and export of snippets (e.g. a text or JSON file). |
+| W9  | Delete unpinned entries automatically after N days (configurable, off by default). |
 
 ## 6. Known limits accepted for version 1
 

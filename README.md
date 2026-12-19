@@ -1,8 +1,10 @@
 # Clipboard
 
-Clipboard history with a global hotkey for Linux (X11) and macOS. Version 0.18.0
-(milestone 3, operation, plus packages, encrypted history, snippets and a clearable search; see
-`REQUIREMENTS.md`).
+Clipboard history with a global hotkey for Linux (X11) and macOS. Version 1.0.0
+(encrypted history, snippets with placeholders, filter tabs, edit and paste; see
+`REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The
+macOS package is built by the release workflow but has not been tested on a Mac
+yet.
 
 ## Purpose
 
@@ -19,7 +21,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_0.18.0_all.deb
+sudo apt install ./clipboard_1.0.0_all.deb
 ```
 
 Then start **Clipboard** from the menu or run `clipboard`. Updates: install the
@@ -88,9 +90,14 @@ Alt+9 shortcut. The window follows the system light or dark setting and accent
 colour. The right side previews the
 selected entry: full text, the image, the file paths, and the stored formats.
 
+Below the search are the filter tabs **All**, **Pinned** (includes snippets),
+**Snippets** and **Images**. A filter combines with the search, and Alt+1 to
+Alt+9 count the visible entries. Each time the picker opens, the filter is back
+on All.
+
 | Key / action                          | Effect                                                     |
 |---------------------------------------|------------------------------------------------------------|
-| Super+V (Linux), Cmd+Shift+V (macOS)  | Opens the picker at the mouse pointer with an empty search. |
+| Super+V (Linux), Cmd+Shift+V (macOS)  | Opens the picker at the mouse pointer (or its last position, see Settings dialog) with an empty search. |
 | Typing                                | Filters the list by text and by name.                      |
 | ✕ in the search field                 | Empties the search: full list, top entry selected. Shown only while there is text. |
 | Up / Down / Page Up / Page Down       | Selects an entry (also while typing in the search).       |
@@ -99,9 +106,11 @@ selected entry: full text, the image, the file paths, and the stored formats.
 | Alt+1 ... Alt+9 (Option on macOS)     | Pastes the entry at that position.                         |
 | Ctrl+P (Cmd+P on macOS)               | Pins or unpins the entry.                                  |
 | Ctrl+N (Cmd+N on macOS)               | New snippet (see Snippets).                                |
+| Ctrl+E (Cmd+E on macOS)               | Edit and paste: opens the text in a dialog; **Paste** or Ctrl+Enter pastes the edited text as plain text, Esc cancels. The entry itself stays unchanged. Text entries only. |
+| Ctrl+Tab (also Ctrl on macOS)         | Next filter tab.                                           |
 | F2                                    | Renames the entry in its line: Enter saves, Esc cancels. Up to 100 characters, one line. An empty name shows the start of the content again. |
 | Delete                                | Deletes the entry. In the search field only when the cursor is at the end of the text. |
-| Right click                           | Menu: Paste, Paste as plain text, Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete. |
+| Right click                           | Menu: Paste, Paste as plain text, Edit and paste, Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete. |
 | Esc                                   | Empties the search if it has text, otherwise hides the picker. |
 | Click outside                         | Hides the picker. A click on its title bar (to move it) does not. |
 
@@ -138,8 +147,13 @@ stores it, Esc cancels. An empty text is refused with a message.
 - Unpinning (Ctrl+P) turns it into a normal entry that can drop out of a full
   history; it stays editable. Delete removes it without asking; Clear history
   keeps it, as it is pinned.
-- Not supported: abbreviations that expand while typing, placeholders such as
-  a date, formatted text or images in a snippet, import and export.
+- Placeholders are filled in when the snippet is pasted: `{date}` (e.g.
+  2026-12-19), `{time}` (e.g. 14:05) and `{clipboard}` (the text currently on
+  the clipboard, empty if there is none). Other text in braces stays as typed.
+  The preview shows the snippet with its placeholders; Edit and paste shows
+  them filled in. The pasted text becomes a new history entry like any copy.
+- Not supported: abbreviations that expand while typing, a cursor
+  placeholder, formatted text or images in a snippet, import and export.
 
 ### Settings dialog
 
@@ -149,6 +163,8 @@ stores it, Esc cancels. An empty text is refused with a message.
 | Size limit per entry  | 1 to 200 MB, all formats of an entry together. Applies at once.      |
 | Hotkey (Linux)        | pynput syntax, e.g. `<cmd>+v` (Super+V) or `<ctrl>+<alt>+v`; needs at least one of `<ctrl>`, `<alt>`, `<cmd>`, `<shift>`. Applies at once; an invalid hotkey is rejected with a message and the previous one stays. Fixed to Cmd+Shift+V on macOS. |
 | Start at login        | Creates or removes the autostart entry (see Usage).                  |
+| Skip passwords from password managers | On by default: content that KeePassXC, 1Password and others mark as secret is not recorded (log line without content). |
+| Open at               | **mouse pointer** (default) or **last position**: the picker opens where it was last closed, with its size. If that spot is on no screen, it opens at the mouse pointer. |
 
 ### Tray menu
 
@@ -189,6 +205,9 @@ only, never the content). It rotates at 1 MB and keeps three old files
 | `history_size` | Unpinned entries kept, 100 to 500, default 500.            |
 | `max_entry_mb` | Size limit per entry in MB, 1 to 200, default 20.          |
 | `hotkey`       | Linux only, pynput syntax, default `<cmd>+v`.              |
+| `skip_secrets` | `true` (default) skips content marked as secret.           |
+| `open_at`      | `mouse` (default) or `last`.                               |
+| `geometry`     | Last position and size of the picker (with `open_at=last`). |
 
 Values outside the range are clamped; a value that is not a number falls back
 to the default (log warning). Edit the file only with the app stopped.
@@ -229,7 +248,7 @@ clipboard anyway.
 ## Behaviour and limits
 
 - Content marked as secret by a password manager (KeePassXC, 1Password and
-  others) is not recorded.
+  others) is not recorded, unless switched off in the settings dialog.
 - Copying the same text or picture again moves the existing entry to the top;
   it keeps the formats stored so far and adds new ones (e.g. HTML when the same
   text is copied again from a browser).
@@ -281,8 +300,8 @@ attaches both to a new GitHub release. The tag must match `VERSION` in
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v0.18.0
-git push origin v0.18.0
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
 Watch the run under **Actions** on GitHub. Both scripts also work locally and
