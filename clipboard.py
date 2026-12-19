@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS).
 
-Version: 0.18.0
+Version: 1.0.0
 Changelog:
+  1.0.0  2026-12-19  Settings "Skip passwords from password managers" (S1, on by default) and "Open at: mouse
+                     pointer / last position" (P1; position and size are kept, off-screen falls back to the
+                     pointer).
   0.18.0 2026-12-19  Fix: a click on the title bar (to move the window) closed the picker on X11 (Cinnamon); losing
                      the focus closes it only with the pointer outside the window frame.
   0.17.0 2026-12-19  Clear the search (P14): ✕ button in the search field; Esc first empties the search, then
@@ -88,12 +91,13 @@ from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QPo
 from PyQt6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPalette, QPixmap,
                          QShortcut)
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QLabel,
-                             QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QSpinBox,
-                             QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
-                             QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+                             QFormLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+                             QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QStackedWidget, QStyle,
+                             QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabBar, QToolButton,
+                             QVBoxLayout, QWidget)
 
-VERSION = "0.18.0"
+VERSION = "1.0.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -253,15 +257,18 @@ def local_paths(uri_list):
     return [path for path in (QUrl(u).toLocalFile() for u in uris if not u.startswith("#")) if path]
 
 
-def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY_BYTES):
+def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY_BYTES, skip_secrets=True):
     """Store one clipboard content. Returns a "seen" token (hash + format names) for `last`, or None.
 
-    store=False only computes the token (pause: the content counts as seen, nothing is written)."""
+    store=False only computes the token (pause: the content counts as seen, nothing is written).
+    skip_secrets: S1, content a password manager marks as secret is not stored (setting "skip_secrets")."""
     if md is None:  # empty clipboard
         return None
     names = md.formats()
-    if any(marker in name for name in names for marker in SECRET_MARKERS):
-        return None
+    if skip_secrets and any(marker in name for name in names for marker in SECRET_MARKERS):
+        if last != "secret":  # once per copy, macOS polls the clipboard twice a second
+            log.info("Skipped content marked as secret by a password manager")  # O4: never the content
+        return "secret"
     has_text = md.hasText()
     text = md.text() if has_text else None
     if text is not None and not text.strip():
@@ -546,6 +553,8 @@ class Window(QWidget):
         self.max_bytes = number("max_entry_mb", MAX_ENTRY_MB, 1, 200) * 1024 * 1024
         # shortcut: the macOS hotkey is fixed (key code check in hotkey_mac), parse the setting there if needed
         self.hotkey_spec = HOTKEY if MAC else s.value("hotkey", HOTKEY, type=str)
+        self.skip_secrets = s.value("skip_secrets", True, type=bool)  # S1
+        self.open_at = "last" if s.value("open_at", "mouse", type=str) == "last" else "mouse"  # P1
 
     def eventFilter(self, obj, event):
         """P2: keyboard picker. The search field keeps the focus, list keys are forwarded to the list."""
@@ -583,6 +592,11 @@ class Window(QWidget):
             self.hide()
         super().changeEvent(event)
 
+    def hideEvent(self, event):
+        if self.open_at == "last":  # P1: position and size for the next popup
+            self.settings.setValue("geometry", self.saveGeometry())
+        super().hideEvent(event)
+
     def unlock(self):
         """S6: opens the history once the system keyring gives the key. Until then an empty in-memory list stands
         in and nothing is recorded (what is copied meanwhile counts as seen, as in a pause); popup() retries.
@@ -610,7 +624,7 @@ class Window(QWidget):
     def capture(self):
         try:
             digest = save(self.db, QApplication.clipboard().mimeData(), self.last, not (self.paused or self.locked),
-                          self.max_items, self.max_bytes)
+                          self.max_items, self.max_bytes, self.skip_secrets)
         except Exception:
             log.exception("Capturing the clipboard failed")
             return
@@ -846,10 +860,13 @@ class Window(QWidget):
         self.search.clear()
         self.search.blockSignals(False)
         self.refresh()  # always: files may have been deleted since the last refresh (H4)
-        pos = QCursor.pos()
-        geo = (QApplication.screenAt(pos) or QApplication.primaryScreen()).availableGeometry()
-        self.move(max(geo.left(), min(pos.x(), geo.right() - self.width())),
-                  max(geo.top(), min(pos.y(), geo.bottom() - self.height())))
+        # P1: at the last position if set and still on a screen (a monitor may be unplugged), else at the pointer
+        if not (self.open_at == "last" and self.restoreGeometry(self.settings.value("geometry", QByteArray(), type=QByteArray))
+                and QApplication.screenAt(self.geometry().center())):
+            pos = QCursor.pos()
+            geo = (QApplication.screenAt(pos) or QApplication.primaryScreen()).availableGeometry()
+            self.move(max(geo.left(), min(pos.x(), geo.right() - self.width())),
+                      max(geo.top(), min(pos.y(), geo.bottom() - self.height())))
         self.show_front()
         self.search.setFocus()
 
@@ -1040,10 +1057,17 @@ def settings_dialog(win):
     hotkey.setToolTip("Cmd+Shift+V, fixed on macOS in this version" if MAC else
                       "pynput syntax, e.g. <cmd>+v (cmd = Super key) or <ctrl>+<alt>+v")
     autostart = QCheckBox(checked=os.path.exists(autostart_file()))
+    secrets = QCheckBox(checked=win.skip_secrets)  # S1
+    secrets.setToolTip("Password managers such as KeePassXC or 1Password mark copied passwords")
+    open_at = QComboBox()  # P1
+    open_at.addItems(["mouse pointer", "last position"])
+    open_at.setCurrentIndex(win.open_at == "last")
     form.addRow("History size (entries)", size)
     form.addRow("Size limit per entry", limit)
     form.addRow("Hotkey", hotkey)
     form.addRow("Start at login", autostart)
+    form.addRow("Skip passwords from password managers", secrets)
+    form.addRow("Open at", open_at)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
@@ -1053,12 +1077,14 @@ def settings_dialog(win):
     old_hotkey = win.hotkey_spec
     win.settings.setValue("history_size", size.value())
     win.settings.setValue("max_entry_mb", limit.value())
+    win.settings.setValue("skip_secrets", secrets.isChecked())
+    win.settings.setValue("open_at", "last" if open_at.currentIndex() else "mouse")
     if not MAC:
         win.settings.setValue("hotkey", hotkey.text().strip())
     win.settings.sync()
     win.load_settings()
-    log.info("Settings saved: history size %d, size limit %d MB, hotkey %s",
-             win.max_items, limit.value(), win.hotkey_spec)
+    log.info("Settings saved: history size %d, size limit %d MB, hotkey %s, skip passwords %s, open at %s",
+             win.max_items, limit.value(), win.hotkey_spec, win.skip_secrets, win.open_at)
     if win.hotkey_spec != old_hotkey:
         if win.listener:
             win.listener.stop()
@@ -1528,11 +1554,43 @@ def selftest(app):
         assert (size.value(), limit.value()) == (MAX_ITEMS, 1), "dialog must show the current values"
         size.setValue(150)
         limit.setValue(5)
+        secrets = [box for box in dialog.findChildren(QCheckBox) if box.isChecked()]
+        assert len(secrets) == 1, "skip passwords is on by default (S1), autostart is off here"
+        secrets[0].setChecked(False)
+        dialog.findChild(QComboBox).setCurrentIndex(1)
         dialog.accept()
     QTimer.singleShot(100, edit_and_ok)
     settings_dialog(win)
     assert win.max_items == 150 and win.max_bytes == 5 * 1024 * 1024
     assert QSettings(settings_path, QSettings.Format.IniFormat).value("max_entry_mb", type=int) == 5
+    assert not win.skip_secrets and win.open_at == "last"
+
+    # S1 switched off: content marked as secret is stored like any other
+    copy(text_md("pw stored", **{"x-kde-passwordManagerHint": b"secret"}))
+    assert count("dect(text)='pw stored'") == 1, "with the setting off a password is recorded"
+    win.settings.setValue("skip_secrets", True)
+    win.load_settings()
+    copy(text_md("pw skipped", **{"x-kde-passwordManagerHint": b"secret"}))
+    assert count("dect(text)='pw skipped'") == 0 and win.last == "secret"
+    with db:
+        db.execute("DELETE FROM items WHERE dect(text)='pw stored'")
+
+    # P1 "last position": the picker opens where it was closed, unless that is off every screen
+    win.popup()
+    win.setGeometry(20, 30, 600, 400)  # smaller than the offscreen screen (800 wide), Qt would push it back in
+    app.processEvents()
+    where = win.geometry()
+    win.hide()
+    QCursor.setPos(300, 200)
+    win.popup()
+    assert win.geometry() == where, "the picker must open at its last position and size"
+    win.move(9000, 9000)
+    win.hide()
+    win.popup()
+    assert QApplication.screenAt(win.geometry().center()), "a position off every screen falls back to the pointer"
+    win.hide()
+    win.settings.setValue("open_at", "mouse")
+    win.load_settings()
 
     # P13: snippets typed in the dialog (Ctrl+N, Ctrl+Enter saves) become pinned entries with their own icon
     seen = []
