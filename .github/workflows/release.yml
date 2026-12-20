@@ -1,4 +1,4 @@
-# Builds the Debian package and the macOS app on a version tag (v0.12.0, ...) and attaches them to a
+# Builds the Debian package, the macOS app and the Windows zip on a version tag (v0.12.0, ...) and attaches them to a
 # GitHub Release. The tag must match VERSION in clipboard.py.
 name: release
 
@@ -52,8 +52,36 @@ jobs:
           name: macos
           path: dist/*.dmg
 
+  windows:
+    runs-on: windows-latest  # x64
+    defaults:
+      run:
+        shell: bash  # Git Bash, so the steps and the build script read like the other jobs
+    steps:
+      - name: Clone the tag  # SHA-256 repository, see the macOS job; LF endings, grep -x and sed expect them
+        run: git clone -c core.autocrlf=false --depth 1 --branch "$GITHUB_REF_NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" .
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Python packages
+        run: python -m pip install PyQt6 pynput cryptography keyring pyinstaller pillow winrt-runtime winrt-Windows.Foundation winrt-Windows.Foundation.Collections winrt-Windows.Globalization winrt-Windows.Graphics.Imaging winrt-Windows.Media.Ocr winrt-Windows.Storage.Streams
+      - name: Install the OCR language of the runner (en-US)
+        continue-on-error: true  # without it the self-test skips the real text recognition and says so
+        shell: pwsh
+        run: Get-WindowsCapability -Online -Name "Language.OCR~~~en-US*" | Where-Object State -ne Installed | Add-WindowsCapability -Online
+      - name: Tag matches VERSION
+        run: grep -qx "VERSION = \"${GITHUB_REF_NAME#v}\"" clipboard.py
+      - name: Self-test
+        run: python clipboard.py --selftest
+      - name: Build .zip
+        run: bash packaging/build-win.sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+
   release:
-    needs: [debian, macos]
+    needs: [debian, macos, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write  # create the release and upload the files

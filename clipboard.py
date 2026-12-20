@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Clipboard - clipboard history with global hotkey (Linux/X11, macOS).
+"""Clipboard - clipboard history with global hotkey (Linux/X11, macOS, Windows 11).
 
-Version: 1.1.0
+Version: 1.2.0
 Changelog:
+  1.2.0  2026-12-20  Windows 11 (W1): hotkey Win+Alt+V and paste via pynput, the picker takes the focus from the
+                     front app, start at login via HKCU\\...\\Run, single instance via a named pipe, text
+                     recognition with the built-in Windows OCR in the user's language (German or English),
+                     content with CanIncludeInClipboardHistory=0 is skipped like password-manager content (S1).
   1.1.0  2026-12-20  Text recognition (P18): Ctrl/Cmd+E or "Recognize text and paste..." on an image entry reads
                      its German and English text (tesseract on Linux, Apple Vision on macOS) in the background and
                      opens it in the "Edit and paste" dialog. Nothing is written to disk or stored, the log gets
@@ -75,7 +79,8 @@ Changelog:
 Usage:
   python3 clipboard.py [--db PATH] [--selftest]
 
-Requires: Python 3.9+, PyQt6, cryptography, keyring, pynput (Linux) or pyobjc (macOS). See README.md.
+Requires: Python 3.9+, PyQt6, cryptography, keyring, pynput (Linux, Windows) or pyobjc (macOS), winrt packages
+(Windows text recognition). See README.md.
 """
 import argparse
 import hashlib
@@ -105,7 +110,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabBar, QToolButton,
                              QVBoxLayout, QWidget)
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -113,9 +118,12 @@ MAX_ENTRY_BYTES = MAX_ENTRY_MB * 1024 * 1024
 # Password managers set these formats so that histories do not record the copy.
 SECRET_MARKERS = ("x-kde-passwordManagerHint", "ConcealedType",
                   "ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore")
+OPT_OUT = "CanIncludeInClipboardHistory"  # Windows: counts as secret only with the value 0 (a 4-byte DWORD)
 MAC = sys.platform == "darwin"
-# Display text; on Linux also the pynput syntax (<cmd> = Super key). macOS checks it in hotkey_mac().
-HOTKEY = "<cmd>+<shift>+v" if MAC else "<cmd>+v"
+WIN = sys.platform == "win32"
+# Display text; on Linux and Windows also the pynput syntax (<cmd> = Super/Windows key). macOS checks it in
+# hotkey_mac(). Windows: Win+V is the system's own history, Ctrl+Shift+V and Ctrl+Alt+V are taken by Office.
+HOTKEY = "<cmd>+<shift>+v" if MAC else "<cmd>+<alt>+v" if WIN else "<cmd>+v"
 # shortcut: fixed wait for the previous app to regain focus, make it a setting if slow machines miss pastes
 PASTE_DELAY_MS = 150
 MAX_NAME = 100  # characters of an entry name (rename)
@@ -127,6 +135,8 @@ PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V
 FILTERS = (("All", "1"), ("Pinned", "(pinned=1 OR snippet=1)"), ("Snippets", "snippet=1"), ("Images", "thumb IS NOT NULL"))
 OCR_TIMEOUT = 30  # P18: seconds until text recognition is given up
 OCR_MISSING = ("Text recognition needs pyobjc-framework-Vision: pip install pyobjc-framework-Vision" if MAC else
+               "Text recognition needs German or English in Windows: Settings > Time & language > Language & region "
+               "> Add a language" if WIN else
                "Text recognition needs tesseract: sudo apt install tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng")
 ID = Qt.ItemDataRole.UserRole
 SNIPPET, STAMP, BADGE = (Qt.ItemDataRole(Qt.ItemDataRole.UserRole + n) for n in (1, 2, 3))  # P12 row parts
@@ -153,6 +163,29 @@ def ns_app():
         return NSApplication.sharedApplication()
     except ImportError:
         return None
+
+
+def force_foreground(hwnd):
+    """Windows: only the app that got the last input may take the focus, and the hotkey arrives through a keyboard
+    hook. Sharing the input state of the front window for the call lets the picker take it (else it only flashes)."""
+    import ctypes
+    from ctypes import wintypes
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.c_void_p)
+    user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    front = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+    me = kernel32.GetCurrentThreadId()
+    attached = front not in (0, me) and user32.AttachThreadInput(me, front, True)
+    user32.SetForegroundWindow(hwnd)
+    if attached:
+        user32.AttachThreadInput(me, front, False)
+
+
+def marked_secret(md):
+    """S1: a password manager or (Windows) the copying app asks histories not to record this content."""
+    return any(marker in name for name in md.formats() for marker in SECRET_MARKERS) or any(
+        OPT_OUT in name and bytes(md.data(name))[:4] == bytes(4) for name in md.formats())
 
 
 class WrongKey(Exception):
@@ -278,7 +311,7 @@ def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY
     if md is None:  # empty clipboard
         return None
     names = md.formats()
-    if skip_secrets and any(marker in name for name in names for marker in SECRET_MARKERS):
+    if skip_secrets and marked_secret(md):
         if last != "secret":  # once per copy, macOS polls the clipboard twice a second
             log.info("Skipped content marked as secret by a password manager")  # O4: never the content
         return "secret"
@@ -463,7 +496,51 @@ def ocr_vision(png):
                          if found.topCandidates_(1))
 
 
-ocr_image = ocr_vision if MAC else ocr_tesseract
+def ocr_language(profile, available):
+    """P18 Windows: the user's OCR language if it is German or English, else German, else English, else None."""
+    if profile and profile.lower()[:2] in ("de", "en"):
+        return profile
+    return next((tag for prefix in ("de", "en") for tag in available if tag.lower().startswith(prefix)), None)
+
+
+def ocr_windows(png):
+    """P18 Windows: text of a PNG image with the built-in Windows OCR (Windows.Media.Ocr), in memory only."""
+    try:
+        import asyncio
+        import ctypes
+        import winrt.windows.foundation.collections  # noqa: F401 - projects the language list
+        from winrt.windows.globalization import Language
+        from winrt.windows.graphics.imaging import BitmapDecoder
+        from winrt.windows.media.ocr import OcrEngine
+        from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
+    except ImportError:
+        raise OcrMissing("Text recognition needs the winrt packages, see README.md") from None
+    ctypes.windll.ole32.CoInitializeEx(None, 0)  # this worker thread joins the multithreaded COM apartment
+    engine = OcrEngine.try_create_from_user_profile_languages()  # first language in Settings with OCR installed
+    profile = engine.recognizer_language.language_tag if engine else None
+    tag = ocr_language(profile, [language.language_tag for language in OcrEngine.available_recognizer_languages])
+    if tag is None:
+        raise OcrMissing(OCR_MISSING)
+    if tag != profile:
+        engine = OcrEngine.try_create_from_language(Language(tag))
+    image, limit = QImage.fromData(png), OcrEngine.max_image_dimension
+    if max(image.width(), image.height()) > limit:  # larger images are refused by the engine
+        png = png_bytes(image.scaled(limit, limit, Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation))
+
+    async def recognize():
+        stream = InMemoryRandomAccessStream()
+        writer = DataWriter(stream)
+        writer.write_bytes(png)
+        await writer.store_async()
+        writer.detach_stream()
+        stream.seek(0)
+        bitmap = await (await BitmapDecoder.create_async(stream)).get_software_bitmap_async()
+        return "\n".join(line.text for line in (await engine.recognize_async(bitmap)).lines)
+    return asyncio.run(recognize())
+
+
+ocr_image = ocr_vision if MAC else ocr_windows if WIN else ocr_tesseract
 
 
 def tidy_ocr(text):
@@ -995,7 +1072,7 @@ class Window(QWidget):
             clip = QApplication.clipboard().mimeData()
             # S1: text built from a secret clipboard ({clipboard}, edited) keeps its password-manager marks
             secrets = {name: clip.data(name) for name in (clip.formats() if clip else ())
-                       if any(marker in name for marker in SECRET_MARKERS)}
+                       if any(marker in name for marker in SECRET_MARKERS + (OPT_OUT,))}
             md = load(self.db, item.data(ID)) if text is None else QMimeData()
             built = text is not None
             if built:
@@ -1069,10 +1146,13 @@ class Window(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+        if WIN and QApplication.platformName() == "windows":  # not in the offscreen selftest
+            force_foreground(int(self.winId()))
 
 
 def hotkey_pynput(win):
-    """Linux/X11: hotkey listener thread and XTest paste via pynput. Returns the paste function."""
+    """Linux/X11 and Windows: hotkey listener thread and paste keystroke (XTest, SendInput) via pynput. Returns the
+    paste function. Windows: neither reaches windows that run as administrator (UIPI)."""
     if not any(m in win.hotkey_spec for m in ("<ctrl>", "<alt>", "<cmd>", "<shift>")):
         raise ValueError("a hotkey needs a modifier (<ctrl>, <alt>, <cmd> or <shift>), else typing opens the picker")
     from pynput import keyboard
@@ -1152,7 +1232,10 @@ def start_hotkey(win):
 
 
 def autostart_file():
-    """O2: the per-user login item this app creates (XDG autostart on Linux, LaunchAgent on macOS)."""
+    """O2: the per-user login item this app creates (XDG autostart on Linux, LaunchAgent on macOS, on Windows the
+    value "Clipboard" under HKEY_CURRENT_USER\\...\\Run, written as key path plus value name)."""
+    if WIN:
+        return r"Software\Microsoft\Windows\CurrentVersion\Run\Clipboard"
     if MAC:
         return os.path.expanduser("~/Library/LaunchAgents/local.clipboard.plist")
     config = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericConfigLocation)
@@ -1166,17 +1249,46 @@ def desktop_quote(arg):
     return '"' + arg.replace("\\", "\\\\").replace("%", "%%") + '"'
 
 
+def autostart_command(db=None):
+    """Same interpreter, script and database as this start; a packaged app (PyInstaller) is its own executable."""
+    program = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+    return program + (["--db", os.path.abspath(db)] if db else [])
+
+
+def autostart_on(path=None):
+    """O2: True if the login item exists."""
+    path = path or autostart_file()
+    if not WIN:
+        return os.path.exists(path)
+    import winreg
+    key, name = path.rsplit("\\", 1)
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            winreg.QueryValueEx(handle, name)
+        return True
+    except OSError:
+        return False
+
+
 def set_autostart(on, path=None, db=None):
     """Creates or removes the login item; it starts this interpreter with this script (and --db if given)."""
     path = path or autostart_file()
+    if WIN:
+        import winreg
+        key, name = path.rsplit("\\", 1)
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            if on:  # shortcut: from source python.exe opens a console at login, the packaged Clipboard.exe does not
+                winreg.SetValueEx(handle, name, 0, winreg.REG_SZ, subprocess.list2cmdline(autostart_command(db)))
+            elif autostart_on(path):
+                winreg.DeleteValue(handle, name)
+        log.info("Autostart %s: HKEY_CURRENT_USER\\%s", "on" if on else "off", path)
+        return
     if not on:
         if os.path.exists(path):
             os.remove(path)
         log.info("Autostart off")
         return
-    # same interpreter, script and database as this start; a packaged app (PyInstaller) is its own executable
-    program = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
-    command = program + (["--db", os.path.abspath(db)] if db else [])
+    command = autostart_command(db)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if MAC:
         with open(path, "wb") as f:
@@ -1262,8 +1374,8 @@ def settings_dialog(win):
     limit = QSpinBox(minimum=1, maximum=200, value=win.max_bytes // (1024 * 1024), suffix=" MB")
     hotkey = QLineEdit(win.hotkey_spec, enabled=not MAC)
     hotkey.setToolTip("Cmd+Shift+V, fixed on macOS in this version" if MAC else
-                      "pynput syntax, e.g. <cmd>+v (cmd = Super key) or <ctrl>+<alt>+v")
-    autostart = QCheckBox(checked=os.path.exists(autostart_file()))
+                      f"pynput syntax, e.g. {HOTKEY} (cmd = {'Windows' if WIN else 'Super'} key) or <ctrl>+<alt>+v")
+    autostart = QCheckBox(checked=autostart_on())
     secrets = QCheckBox(checked=win.skip_secrets)  # S1
     secrets.setToolTip("Password managers such as KeePassXC or 1Password mark copied passwords")
     open_at = QComboBox()  # P1
@@ -1302,7 +1414,7 @@ def settings_dialog(win):
             state = f"{old_hotkey} stays active" if start_hotkey(win) else "no hotkey is active"
             QMessageBox.warning(win, "Clipboard", f"The hotkey {rejected} cannot be used, {state}. "
                                                   "Details in clipboard.log.")
-    if autostart.isChecked() != os.path.exists(autostart_file()):
+    if autostart.isChecked() != autostart_on():
         try:
             set_autostart(autostart.isChecked(), db=win.db_arg)
         except OSError as e:
@@ -1779,8 +1891,12 @@ def selftest(app):
     win.load_settings()
     copy(text_md("pw skipped", **{"x-kde-passwordManagerHint": b"secret"}))
     assert count("dect(text)='pw skipped'") == 0 and win.last == "secret"
+    opt_out = f'application/x-qt-windows-mime;value="{OPT_OUT}"'  # how Qt names the Windows format
+    copy(text_md("opted out", **{opt_out: bytes(4)}))
+    copy(text_md("opted in", **{opt_out: b"\x01\0\0\0"}))
+    assert count("dect(text)='opted out'") == 0 and count("dect(text)='opted in'") == 1, "only the value 0 skips"
     with db:
-        db.execute("DELETE FROM items WHERE dect(text)='pw stored'")
+        db.execute("DELETE FROM items WHERE dect(text) IN ('pw stored', 'opted in')")
 
     # P1 "last position": the picker opens where it was closed, unless that is off every screen
     win.popup()
@@ -2007,17 +2123,22 @@ def selftest(app):
         pass
     finally:
         subprocess.run = real_run
-    # real recognition of a rendered image where the engine is installed (tesseract with deu+eng, Vision on macOS)
+    # Windows language choice: the user's if German or English, else German, else English, else none
+    assert ocr_language("de-DE", ["de-DE", "en-US"]) == "de-DE" and ocr_language("en-GB", ["de-DE"]) == "en-GB"
+    assert ocr_language("fr-FR", ["fr-FR", "en-US", "de-CH"]) == "de-CH" and ocr_language(None, ["en-US"]) == "en-US"
+    assert ocr_language("fr-FR", ["fr-FR"]) is None
+    # real recognition of a rendered image where the engine is installed (tesseract with deu+eng, Vision on macOS,
+    # Windows OCR in the runner's language: an English engine may read the umlauts wrong, so only "ndern" counts)
     sample = QImage(560, 140, QImage.Format.Format_RGB32)
     sample.fill(Qt.GlobalColor.white)
     painter = QPainter(sample)
-    painter.setFont(QFont("DejaVu Sans" if not MAC else "Helvetica", 28))
+    painter.setFont(QFont("Helvetica" if MAC else "Segoe UI" if WIN else "DejaVu Sans", 28))
     painter.setPen(Qt.GlobalColor.black)
     painter.drawText(QRect(20, 10, 520, 120), Qt.AlignmentFlag.AlignLeft, "Größe ändern\nResize")
     painter.end()
     try:
         found = tidy_ocr(ocr_image(png_bytes(sample)))
-        assert "Größe" in found and "Resize" in found, f"real OCR found {found!r}"
+        assert "Resize" in found and ("Größe" in found or WIN and "ndern" in found), f"real OCR found {found!r}"
         print("selftest: real OCR ok")
     except OcrMissing:
         print("selftest: real OCR skipped (engine or language pack not installed)")
@@ -2027,16 +2148,27 @@ def selftest(app):
     assert count("snippet=1") == 5, "clear history keeps snippets"
     win.hide()
 
-    # O2: autostart entry is created with this script and removed again (temp path, real login items untouched)
-    entry = os.path.join(tmp.name, "autostart", "clipboard.plist" if MAC else "clipboard.desktop")
+    # O2: autostart entry is created with this script and removed again (temp path or registry key, real login
+    # items untouched)
+    entry = (rf"Software\Clipboard-selftest-{os.getpid()}\Clipboard" if WIN else
+             os.path.join(tmp.name, "autostart", "clipboard.plist" if MAC else "clipboard.desktop"))
+
+    def stored():
+        if WIN:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, entry.rsplit("\\", 1)[0]) as handle:
+                return winreg.QueryValueEx(handle, "Clipboard")[0].encode()
+        with open(entry, "rb") as f:
+            return f.read()
     set_autostart(True, entry)
-    with open(entry, "rb") as f:
-        assert os.path.abspath(__file__).encode() in f.read()
+    assert autostart_on(entry) and os.path.abspath(__file__).encode() in stored()
     set_autostart(False, entry)
-    assert not os.path.exists(entry)
+    assert not autostart_on(entry)
     set_autostart(True, entry, db="history.db")
-    with open(entry, "rb") as f:
-        assert os.path.abspath("history.db").encode() in f.read(), "autostart must keep --db"
+    assert os.path.abspath("history.db").encode() in stored(), "autostart must keep --db"
+    if WIN:
+        import winreg
+        winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER, entry.rsplit("\\", 1)[0])  # the value goes with its key
     assert desktop_quote('/a b/$x "y" 100%\\') == '"/a b/\\\\$x \\\\"y\\\\" 100%%\\\\\\\\"'
 
     # O1: a hand-edited typo in settings.ini falls back to the default instead of stopping the app
@@ -2052,7 +2184,8 @@ def selftest(app):
             pass
 
     # O3: a second start finds the first one and makes it show its window
-    name = os.path.join(tmp.name, "instance")  # full path: a private socket, no clash with a running app
+    # full path (Windows: own pipe name): a private socket, no clash with a running app
+    name = f"Clipboard-selftest-{os.getpid()}" if WIN else os.path.join(tmp.name, "instance")
     assert not notify_running(name)
     shown = []
     server = listen(name, lambda: shown.append(True))
@@ -2086,16 +2219,20 @@ def main():
 
     data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
     os.makedirs(data_dir, exist_ok=True)
-    os.chmod(data_dir, 0o700)  # S5, also for a folder that already existed: the history holds everything copied
+    # S5, also for a folder that already existed: the history holds everything copied. Windows ignores the mode,
+    # %APPDATA% is private to the user by the profile's own permissions.
+    os.chmod(data_dir, 0o700)
     # O4: about 1 MB per file, clipboard.log plus 3 old ones
     log_file = logging.handlers.RotatingFileHandler(os.path.join(data_dir, "clipboard.log"), maxBytes=1024 * 1024,
                                                     backupCount=3, encoding="utf-8")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
-                        handlers=[log_file, logging.StreamHandler()])
+                        handlers=[log_file] + ([logging.StreamHandler()] if sys.stderr else []))  # none in Clipboard.exe
     # O3: socket in the private runtime folder ($XDG_RUNTIME_DIR), not /tmp where other users could block it.
+    # Windows: a named pipe per user (a name, not a path); UserAccessOption limits it to this user.
     # shortcut: two starts in the same ~0.5 s can both run, add a QLockFile if that shows up in practice
-    instance = os.path.join(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation),
-                            "Clipboard.sock")
+    instance = ("Clipboard-" + os.environ.get("USERNAME", "") if WIN else
+                os.path.join(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation),
+                             "Clipboard.sock"))
     if notify_running(instance):
         log.info("Clipboard is already running, its window was opened")
         return 0

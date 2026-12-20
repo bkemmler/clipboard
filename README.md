@@ -1,10 +1,11 @@
 # Clipboard
 
-Clipboard history with a global hotkey for Linux (X11) and macOS. Version 1.0.0
-(encrypted history, snippets with placeholders, filter tabs, edit and paste; see
-`REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The
-macOS package is built by the release workflow but has not been tested on a Mac
-yet.
+Clipboard history with a global hotkey for Linux (X11), macOS and Windows 11.
+Version 1.2.0 (encrypted history, snippets with placeholders, filter tabs, edit
+and paste, text recognition in images; see `REQUIREMENTS.md`). Developed and
+tested on Debian 13 (Cinnamon, X11). The macOS and Windows packages are built by
+the release workflow; the Windows version is new in 1.2.0 and not yet tested on
+a real Windows PC.
 
 ## Purpose
 
@@ -21,7 +22,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_1.1.0_all.deb
+sudo apt install ./clipboard_1.2.0_all.deb
 ```
 
 apt also installs the recommended `tesseract-ocr` with German and English data
@@ -47,6 +48,30 @@ history and settings stay in your home folder).
    the next section). At the first start after an
    update macOS also asks whether Clipboard may use its key in the Keychain:
    enter your login password and click **Always Allow** (see Encryption).
+
+**Windows 11 x64** (`Clipboard-<version>-windows.zip`, portable, Python and Qt included):
+
+1. Extract the zip, e.g. to `C:\Users\<you>\Apps`. It contains the folder
+   `Clipboard` with `Clipboard.exe`. No installation, no administrator rights.
+2. Start `Clipboard.exe`. The program is not signed, so SmartScreen warns
+   ("Windows protected your PC"): click **More info**, then **Run anyway**.
+   Antivirus programs sometimes flag unsigned PyInstaller programs as well;
+   the zip comes from the GitHub release workflow of this repository.
+3. Optional: right-click `Clipboard.exe` > **Pin to Start** or
+   **Pin to taskbar** (there is no Start menu entry), and tick
+   **Start at login** in the settings dialog.
+
+The hotkey is **Win+Alt+V**. Data, settings and log are in
+`%APPDATA%\Clipboard`, the key in the Windows Credential Manager, so the folder
+holds only the program.
+
+- Update: quit Clipboard from the tray icon (**Quit**), replace the contents of
+  the `Clipboard` folder with the new zip, start it again. History and
+  settings stay.
+- Remove: untick **Start at login**, quit Clipboard, delete the folder.
+  Optionally delete `%APPDATA%\Clipboard` and the entry **Clipboard** in
+  Credential Manager (Windows Credentials).
+- Moving the folder: untick and tick **Start at login** again.
 
 ### macOS: "Direct paste is off" after allowing the permissions
 
@@ -116,13 +141,18 @@ open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEven
 ## Requirements (running from source)
 
 - Python 3.9 or newer
-- PyQt6, cryptography and keyring, plus pynput on Linux and pyobjc on macOS
+- PyQt6, cryptography and keyring, plus pynput on Linux and Windows and pyobjc on macOS
   - Debian 13: `sudo apt install python3-pyqt6 python3-pynput python3-cryptography python3-keyring libxcb-cursor0 qt6-svg-plugins`
     (`qt6-svg-plugins` draws the icon `clipboard.svg`, keep it next to `clipboard.py`).
     Optional for text recognition in images: `sudo apt install tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng`
   - macOS (Homebrew Python refuses global pip installs, so use a virtual environment):
     `python3 -m venv ~/.venvs/clipboard && ~/.venvs/clipboard/bin/pip install PyQt6 pyobjc-framework-Quartz pyobjc-framework-Vision cryptography keyring`,
     then start with `~/.venvs/clipboard/bin/python clipboard.py`
+  - Windows 11 (Python from python.org):
+    `py -m venv %USERPROFILE%\venvs\clipboard`, then
+    `%USERPROFILE%\venvs\clipboard\Scripts\pip install PyQt6 pynput cryptography keyring winrt-runtime winrt-Windows.Foundation winrt-Windows.Foundation.Collections winrt-Windows.Globalization winrt-Windows.Graphics.Imaging winrt-Windows.Media.Ocr winrt-Windows.Storage.Streams`
+    (the `winrt-` packages are only needed for text recognition), start with
+    `%USERPROFILE%\venvs\clipboard\Scripts\pythonw clipboard.py`
 - macOS: allow **Accessibility** and **Input Monitoring** in System Settings >
   Privacy & Security for the program that starts Python (Terminal, iTerm, ...),
   then restart the app. Without it the hotkey does nothing and Enter only puts
@@ -142,11 +172,14 @@ clicking outside it keeps the recording running. Only one instance runs per
 user: starting the app again opens the window of the running one and exits.
 
 To start Clipboard at login, tick **Start at login** in the settings dialog. The
-app writes `~/.config/autostart/clipboard.desktop` (Linux) or
-`~/Library/LaunchAgents/local.clipboard.plist` (macOS) with the Python and
-script path it was started from, or the path of the macOS app (and `--db` if
-given), and removes the file when you untick it. After moving the script, the
-virtual environment or the app, untick and tick it again. The window also opens after login. macOS: started at login,
+app writes `~/.config/autostart/clipboard.desktop` (Linux),
+`~/Library/LaunchAgents/local.clipboard.plist` (macOS) or the value
+`Clipboard` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`
+(Windows) with the Python and script path it was started from, or the path of
+the app (and `--db` if given), and removes it when you untick it. After moving
+the script, the virtual environment or the app, untick and tick it again.
+Windows from source: the entry starts the Python it was set with; with
+`python.exe` a console window opens at login, so set it from `pythonw.exe`. The window also opens after login. macOS: started at login,
 Python itself may need the Accessibility permission (not tested yet).
 
 ### Picker
@@ -167,7 +200,7 @@ on All.
 
 | Key / action                          | Effect                                                     |
 |---------------------------------------|------------------------------------------------------------|
-| Super+V (Linux), Cmd+Shift+V (macOS)  | Opens the picker at the mouse pointer (or its last position, see Settings dialog) with an empty search. |
+| Super+V (Linux), Cmd+Shift+V (macOS), Win+Alt+V (Windows) | Opens the picker at the mouse pointer (or its last position, see Settings dialog) with an empty search. |
 | Typing                                | Filters the list by text and by name.                      |
 | ✕ in the search field                 | Empties the search: full list, top entry selected. Shown only while there is text. |
 | Up / Down / Page Up / Page Down       | Selects an entry (also while typing in the search).       |
@@ -184,7 +217,7 @@ on All.
 | Esc                                   | Empties the search if it has text, otherwise hides the picker. |
 | Click outside                         | Hides the picker. A click on its title bar (to move it) does not. |
 
-Pasting sends Ctrl+V (Linux) or Cmd+V (macOS). Linux terminals need
+Pasting sends Ctrl+V (Linux, Windows) or Cmd+V (macOS). Linux terminals need
 Ctrl+Shift+V: there the entry is on the clipboard and you press that yourself.
 A file entry whose files no longer exist is shown struck through and cannot be
 pasted.
@@ -205,10 +238,15 @@ words are not joined.
 - Linux uses `tesseract` with the language data `deu` and `eng`. If it or a
   language is missing, the picker shows the install command.
 - macOS uses Apple's Vision framework; nothing to install for the app.
+- Windows uses its built-in text recognition in your display language if that
+  is German or English, otherwise German, otherwise English, whichever is
+  installed. With none of them the picker says where to add one (Settings >
+  Time & language > Language & region > Add a language). An English engine may
+  misread umlauts.
 - It runs in the background ("Recognizing text..."), the picker stays usable.
   It stops after 30 seconds. Closing the picker discards the result.
 - The image stays on this computer: tesseract gets it through a pipe, Vision in
-  memory. Nothing is written to disk, the recognized text is not stored with
+  and Windows in memory. Nothing is written to disk, the recognized text is not stored with
   the image, and the log gets only the duration. Pasting it creates a normal
   history entry, like any copy.
 - Images only, not image files copied in the file manager and not PDFs. Images
@@ -252,7 +290,7 @@ stores it, Esc cancels. An empty text is refused with a message.
 |-----------------------|----------------------------------------------------------------------|
 | History size          | Unpinned entries kept, 100 to 500. Applies with the next copy.       |
 | Size limit per entry  | 1 to 200 MB, all formats of an entry together. Applies at once.      |
-| Hotkey (Linux)        | pynput syntax, e.g. `<cmd>+v` (Super+V) or `<ctrl>+<alt>+v`; needs at least one of `<ctrl>`, `<alt>`, `<cmd>`, `<shift>`. Applies at once; an invalid hotkey is rejected with a message and the previous one stays. Fixed to Cmd+Shift+V on macOS. |
+| Hotkey (Linux, Windows) | pynput syntax, e.g. `<cmd>+v` (Super+V), `<cmd>+<alt>+v` (Win+Alt+V) or `<ctrl>+<alt>+v`; needs at least one of `<ctrl>`, `<alt>`, `<cmd>`, `<shift>`. Applies at once; an invalid hotkey is rejected with a message and the previous one stays. Fixed to Cmd+Shift+V on macOS. |
 | Start at login        | Creates or removes the autostart entry (see Usage).                  |
 | Skip passwords from password managers | On by default: content that KeePassXC, 1Password and others mark as secret is not recorded (log line without content). |
 | Open at               | **mouse pointer** (default) or **last position**: the picker opens where it was last closed, with its size. If that spot is on no screen any more (monitor removed), it is moved back onto a screen, or opens at the mouse pointer. |
@@ -277,12 +315,12 @@ stores it, Esc cancels. An empty text is refused with a message.
 
 ## Output and settings
 
-| File            | Linux                          | macOS                                      |
-|-----------------|--------------------------------|--------------------------------------------|
-| `history.db`    | `~/.local/share/Clipboard/`    | `~/Library/Application Support/Clipboard/` |
-| `clipboard.log` | same folder                    | same folder                                |
-| `settings.ini`  | same folder                    | same folder                                |
-| `history.db.unreadable-<date>` | same folder, only after a key loss (see Encryption) | same folder |
+| File            | Linux                          | macOS                                      | Windows                 |
+|-----------------|--------------------------------|--------------------------------------------|-------------------------|
+| `history.db`    | `~/.local/share/Clipboard/`    | `~/Library/Application Support/Clipboard/` | `%APPDATA%\Clipboard\`  |
+| `clipboard.log` | same folder                    | same folder                                | same folder             |
+| `settings.ini`  | same folder                    | same folder                                | same folder             |
+| `history.db.unreadable-<date>` | same folder, only after a key loss (see Encryption) | same folder | same folder |
 
 The log records start, stop, settings changes, errors and skipped content (size
 only, never the content). It rotates at 1 MB and keeps three old files
@@ -295,7 +333,7 @@ only, never the content). It rotates at 1 MB and keeps three old files
 | `paused`       | `true` while recording is paused.                          |
 | `history_size` | Unpinned entries kept, 100 to 500, default 500.            |
 | `max_entry_mb` | Size limit per entry in MB, 1 to 200, default 20.          |
-| `hotkey`       | Linux only, pynput syntax, default `<cmd>+v`.              |
+| `hotkey`       | Linux and Windows, pynput syntax, default `<cmd>+v` (Linux) or `<cmd>+<alt>+v` (Windows). |
 | `skip_secrets` | `true` (default) skips content marked as secret.           |
 | `open_at`      | `mouse` (default) or `last`.                               |
 | `geometry`     | Last position and size of the picker (with `open_at=last`). |
@@ -304,7 +342,8 @@ Values outside the range are clamped; a value that is not a number falls back
 to the default (log warning). Edit the file only with the app stopped.
 
 At every start the folder is set to access for the current user only (700) and
-the database file to 600, also with `--db`. Deleted entries are overwritten in
+the database file to 600, also with `--db` (Windows ignores this; there
+`%APPDATA%` is protected by the permissions of your user profile). Deleted entries are overwritten in
 the file (SQLite `secure_delete`). Databases of older versions are upgraded
 automatically. The database of the predecessor ClipHistory 0.1.0
 (`.../ClipHistory/`) is not taken over.
@@ -320,7 +359,8 @@ clipboard anyway.
 
 - The key is random and created at the first start. It is kept in the system
   keyring under the service **Clipboard**: the Secret Service (GNOME Keyring,
-  KWallet) on Linux, the login Keychain on macOS. There is no extra password.
+  KWallet) on Linux, the login Keychain on macOS, the Credential Manager on
+  Windows. There is no extra password.
 - An unencrypted database of an older version is encrypted once at the first
   start (log line `History encrypted: N entries`) and then compacted.
 - No keyring available (none installed, it stays locked, or the key of an
@@ -339,7 +379,9 @@ clipboard anyway.
 ## Behaviour and limits
 
 - Content marked as secret by a password manager (KeePassXC, 1Password and
-  others) is not recorded, unless switched off in the settings dialog.
+  others) is not recorded, unless switched off in the settings dialog. On
+  Windows this includes content that its source excludes from the Windows
+  clipboard history (`CanIncludeInClipboardHistory` = 0).
 - Copying the same text or picture again moves the existing entry to the top;
   it keeps the formats stored so far and adds new ones (e.g. HTML when the same
   text is copied again from a browser).
@@ -353,7 +395,8 @@ clipboard anyway.
 - The wait before the paste keystroke (`PASTE_DELAY_MS`, 150 ms) is a
   constant in the script.
 - Single instance uses the local socket `Clipboard.sock` in the per-user
-  runtime folder (`$XDG_RUNTIME_DIR` on Linux). If it cannot be created, the
+  runtime folder (`$XDG_RUNTIME_DIR` on Linux), on Windows the named pipe
+  `Clipboard-<user name>`. If it cannot be created, the
   log says so and the app runs without the check. Two starts within about half
   a second can both run.
 - Lowering the history size removes the oldest unpinned entries with the next
@@ -374,6 +417,13 @@ clipboard anyway.
   layouts.
 - macOS: the clipboard is polled twice a second, because macOS has no change
   notification for background apps.
+- Windows: hotkey and paste use pynput (keyboard hook and SendInput). Windows
+  does not let them reach programs running as administrator: there the hotkey
+  does nothing and Enter only puts the entry on the clipboard. Do not run
+  Clipboard itself as administrator. Win+V stays the Windows clipboard history.
+- Windows: the picker takes the keyboard focus from the active program when it
+  opens; when it closes, Windows normally activates that program again, which
+  then gets the paste keystroke.
 - Wayland sessions are not supported.
 - Linux dark mode: Qt learns the dark setting from the desktop portal or the
   GTK theme. If the window stays light in a dark desktop, start the app with
@@ -385,19 +435,24 @@ clipboard anyway.
 ### Publishing a release
 
 `.github/workflows/release.yml` runs when a version tag is pushed. It runs the
-self-test on Debian 13 and the current macOS runner (Apple Silicon), builds the Debian package
-(`packaging/build-deb.sh`) and the macOS app (`packaging/build-mac.sh`) and
-attaches both to a new GitHub release. The tag must match `VERSION` in
+self-test on Debian 13, the current macOS runner (Apple Silicon) and the
+current Windows runner, builds the Debian package (`packaging/build-deb.sh`),
+the macOS app (`packaging/build-mac.sh`) and the Windows zip
+(`packaging/build-win.sh`, runs in Git Bash) and attaches all three to a new
+GitHub release. The Windows runner installs the English text recognition for
+the self-test; if that fails, the real recognition test is skipped. The tag must match `VERSION` in
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.2.0
+git push origin v1.2.0
 ```
 
-Watch the run under **Actions** on GitHub. Both scripts also work locally and
+Watch the run under **Actions** on GitHub. The scripts also work locally and
 write to `dist/` (the macOS one needs `pip install PyQt6
-pyobjc-framework-Quartz pyobjc-framework-Vision cryptography keyring pyinstaller pillow`). The macOS app gets an ad-hoc signature
+pyobjc-framework-Quartz pyobjc-framework-Vision cryptography keyring pyinstaller pillow`,
+the Windows one the source packages listed under Requirements plus
+`pyinstaller pillow`). The macOS app gets an ad-hoc signature
 only; signing with a Developer ID and notarizing needs an Apple developer
 account.
 

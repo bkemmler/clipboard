@@ -1,7 +1,9 @@
 # Clipboard - Requirements Specification
 
-Version 2.1, 2026-12-20. Status: agreed. Implementation status as of
-Clipboard 1.1.0. New in 2.1: text recognition in images (P18), new wish W10.
+Version 2.2, 2026-12-20. Status: agreed. Implementation status as of
+Clipboard 1.2.0. New in 2.2: Windows 11 is a must platform (O8, was wish W1),
+third status column for Windows, the Rust rewrite option is dropped.
+New in 2.1: text recognition in images (P18), new wish W10.
 New in 2.0: S1 can be switched off, P1 can open at the last
 position, snippet placeholders (P15), filter tabs (P16), edit and paste (P17,
 was wish W6), new wish W9. New in 1.6: clearing the search (P14; P2 adjusted for Esc).
@@ -21,11 +23,9 @@ any earlier entry with a few keystrokes.
 |-------------|----------|
 | Users       | The author, on his own machines. Distribution to others is not a goal of version 1. |
 | Language    | Application UI and all documents in English. |
-| Must        | Debian 13 with X11 (Cinnamon); macOS 13 or newer on Apple Silicon. |
-| Wish        | Windows 11 as a portable application. |
-| Out of scope | Linux on Wayland; synchronisation between machines. |
-| Technology  | Python 3, PyQt6, SQLite, plus one helper library for the global hotkey and simulated paste (chosen in milestone 1). |
-| Later option | Rewrite in Rust if Windows portable or distribution becomes mandatory. The SQLite database stays readable. |
+| Must        | Debian 13 with X11 (Cinnamon); macOS 13 or newer on Apple Silicon; Windows 11 x64 as a portable application (since 2.2). |
+| Out of scope | Linux on Wayland; Windows 10 and Windows on ARM; synchronisation between machines. |
+| Technology  | Python 3, PyQt6, SQLite, plus one helper library for the global hotkey and simulated paste (pynput on Linux and Windows, Quartz on macOS). One script for all platforms. |
 | Predecessor | Prototype `cliphistory.py` 0.1.0. Its database is not migrated. |
 
 ## 3. Terms
@@ -39,39 +39,40 @@ any earlier entry with a few keystrokes.
 
 ## 4. Mandatory requirements
 
-Each requirement has an acceptance check. "Both platforms" means Debian 13/X11
-and macOS.
+Each requirement has an acceptance check. "All platforms" means Debian 13/X11,
+macOS and Windows 11.
 
-The column **Status** shows Debian first, then macOS:
+The column **Status** shows Debian first, then macOS, then Windows:
 
 | Mark | Meaning |
 |------|---------|
 | ✅   | Implemented, self-test passes, accepted by the author's milestone test. |
 | 🟡   | Implemented, but the acceptance check has not been run completely (see note). |
-| ⬜   | Not accepted yet. On macOS the code exists, but the Accessibility permission is unsolved and no milestone was tested there. |
+| ⬜   | Not accepted yet. macOS: the code exists, no milestone was tested there. Windows: the code exists since 1.2.0, only the self-test on the GitHub runner has run. |
+| –    | Does not apply to this platform. |
 
 ### 4.1 Capture
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| C1  | Capture plain text. | Copy text in an editor; it appears as the top entry within 1 second. | ✅ ⬜ |
-| C2  | Capture formatted text with its formatting. | Copy bold text from a browser or word processor, paste the entry later into a word processor; formatting is kept. | ✅ ⬜ |
-| C3  | Capture images. | Copy an image from a browser and take a screenshot to the clipboard; both appear with a thumbnail and paste correctly into an image-capable application. | ✅ ⬜ |
-| C4  | Capture copied files as references (paths), not file contents. | Copy two files in the file manager, select the entry later, paste in the file manager; both files are pasted. | ✅ ⬜ |
-| C5  | Capture application-specific formats as raw data, without a guarantee that pasting works. | Copy cells from a spreadsheet, select the entry later, paste into the same spreadsheet application; all formats offered by the source are stored (visible in the preview). | ✅ ⬜ |
-| C6  | Copying the same content again moves the existing entry to the top instead of creating a duplicate. | Copy A, B, A; the history shows A, B. | ✅ ⬜ |
-| C7  | Ignore empty and whitespace-only content. | Copy a single space; no entry is created. | ✅ ⬜ |
-| C8  | On Linux, record only the clipboard, not the primary selection (mouse selection). | Select text with the mouse without copying; no entry is created. | ✅ – |
-| C9  | Skip content larger than the size limit per entry (default 20 MB). | Copy an image above the limit; no entry is created and the log has one line about it. | ✅ ⬜ |
+| C1  | Capture plain text. | Copy text in an editor; it appears as the top entry within 1 second. | ✅ ⬜ ⬜ |
+| C2  | Capture formatted text with its formatting. | Copy bold text from a browser or word processor, paste the entry later into a word processor; formatting is kept. | ✅ ⬜ ⬜ |
+| C3  | Capture images. | Copy an image from a browser and take a screenshot to the clipboard; both appear with a thumbnail and paste correctly into an image-capable application. | ✅ ⬜ ⬜ |
+| C4  | Capture copied files as references (paths), not file contents. | Copy two files in the file manager, select the entry later, paste in the file manager; both files are pasted. | ✅ ⬜ ⬜ |
+| C5  | Capture application-specific formats as raw data, without a guarantee that pasting works. | Copy cells from a spreadsheet, select the entry later, paste into the same spreadsheet application; all formats offered by the source are stored (visible in the preview). | ✅ ⬜ ⬜ |
+| C6  | Copying the same content again moves the existing entry to the top instead of creating a duplicate. | Copy A, B, A; the history shows A, B. | ✅ ⬜ ⬜ |
+| C7  | Ignore empty and whitespace-only content. | Copy a single space; no entry is created. | ✅ ⬜ ⬜ |
+| C8  | On Linux, record only the clipboard, not the primary selection (mouse selection). | Select text with the mouse without copying; no entry is created. | ✅ – – |
+| C9  | Skip content larger than the size limit per entry (default 20 MB). | Copy an image above the limit; no entry is created and the log has one line about it. | ✅ ⬜ ⬜ |
 
 ### 4.2 History
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| H1  | The history size is configurable from 100 to 500 entries, default 500. The oldest unpinned entries are removed first. There is no age limit. | Set the size to 100, copy 105 distinct texts; exactly 100 unpinned entries remain, the 5 oldest are gone. | ✅ ⬜ |
-| H2  | History and pinned entries survive application restarts and reboots. | Quit and start the application; all entries are still present. | ✅ ⬜ |
-| H3  | Entries can be pinned and unpinned (Ctrl+P / Cmd+P and context menu). Pinned entries are shown in a separate block above the history, do not count towards the history size, and are never removed automatically. | Pin an entry, then copy more items than the history size; the pinned entry is still present. | ✅ ⬜ |
-| H4  | A file entry whose file no longer exists is marked as invalid and cannot be pasted. | Copy a file, delete it, open the picker; the entry is visibly marked. | ✅ ⬜ |
+| H1  | The history size is configurable from 100 to 500 entries, default 500. The oldest unpinned entries are removed first. There is no age limit. | Set the size to 100, copy 105 distinct texts; exactly 100 unpinned entries remain, the 5 oldest are gone. | ✅ ⬜ ⬜ |
+| H2  | History and pinned entries survive application restarts and reboots. | Quit and start the application; all entries are still present. | ✅ ⬜ ⬜ |
+| H3  | Entries can be pinned and unpinned (Ctrl+P / Cmd+P and context menu). Pinned entries are shown in a separate block above the history, do not count towards the history size, and are never removed automatically. | Pin an entry, then copy more items than the history size; the pinned entry is still present. | ✅ ⬜ ⬜ |
+| H4  | A file entry whose file no longer exists is marked as invalid and cannot be pasted. | Copy a file, delete it, open the picker; the entry is visibly marked. | ✅ ⬜ ⬜ |
 
 Note H3: the pinned block is marked by ★ and bold text, without a separator
 line; accepted by the author.
@@ -80,27 +81,27 @@ line; accepted by the author.
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| P1  | A global hotkey opens the picker at the mouse position. Default: Super+V on Linux and Windows, Cmd+Shift+V on macOS. Configurable. Since 2.0 the setting "Open at" offers "last position": the picker opens where it was closed, with its size; a spot on no screen is moved back onto a screen (Qt) or falls back to the mouse pointer. | Press the hotkey while another application is active; the picker appears at the mouse pointer. With "last position": move and resize the picker, close it, open it again; it is in the same place and size. | ✅ ⬜ (last position 🟡) |
-| P2  | The picker is fully usable by keyboard: typing filters immediately, arrow keys select, Esc (on an empty search, see P14) or a click outside closes; a click on its title bar (to move it) does not. | Operate the picker without touching the mouse. | ✅ ⬜ |
-| P3  | Enter performs a direct paste of the selected entry into the previously active application. | With a text editor active: hotkey, select, Enter; the text appears in the editor. | ✅ ⬜ |
-| P4  | Shift+Enter pastes the entry as plain text without formatting. | Paste a formatted entry into a word processor with Shift+Enter; no formatting arrives. | ✅ ⬜ |
-| P5  | Alt+1 to Alt+9 directly paste the entry at that position. | Alt+2 pastes the second visible entry. | ✅ ⬜ |
-| P6  | Delete removes the selected entry. | Press Delete; the entry disappears and stays gone after a restart. | ✅ ⬜ |
-| P7  | If direct paste is not possible, the entry is only placed on the clipboard and the user pastes manually. This applies on macOS without the Accessibility permission (the application shows a hint how to grant it) and in Linux terminals (the user presses Ctrl+Shift+V). | Revoke the permission on macOS, select an entry; a hint is shown and Cmd+V pastes the entry. | ✅ ⬜ |
-| P8  | The list shows one line per entry: start of the text or thumbnail with dimensions, a type icon, and the time of capture. | Visual check with text, image, file and raw entries. | ✅ ⬜ |
-| P9  | A preview pane next to the list shows the selected entry completely: text scrollable, image fitted, file paths for files, the list of formats for application-specific data. | Select one entry of each kind. | ✅ ⬜ |
-| P10 | The history window remains reachable from the tray icon (menu bar icon on macOS). On macOS the application runs without a Dock icon where possible; a Dock icon is acceptable in version 1. | Open the window from the tray on both platforms. | ✅ ⬜ |
-| P11 | An entry can be renamed with F2 or the context menu, inline in its line: Enter saves, Esc cancels. The name has at most 100 characters on one line, surrounding blanks are removed; an empty name restores the automatic text. The name replaces the start of the text in the list (bold); the preview still shows the content. Pasting always uses the content. The search finds name and content. Copying the same content again keeps the name. A name does not protect from removal (pinning does). Databases of older versions are upgraded. | Rename an entry, paste it (the content arrives), search for the name, copy the content again (the name stays), clear the name (the text returns), restart (the name stays). | 🟡 ⬜ |
-| P12 | Modern look (since 0.14.0): follows the system light/dark setting and accent colour; rounded, clean styling; two-line rows (bold name or first line, grey snippet or image size or path below, thumbnail or type icon left, time, ★ and Alt+1 to 9 right), 8 to 10 rows visible; own application icon for tray, Debian menu and macOS app. The window frame stays. | Visual check in light and dark mode on both platforms; O6 still met; keyboard operation and pasting unchanged. | 🟡 ⬜ |
-| P13 | Snippets: "New snippet..." (tray menu, context menu, Ctrl+N or Cmd+N in the picker) opens a dialog with an optional name (rules of P11) and a required plain text, several lines allowed; Save or Ctrl/Cmd+Enter stores, Esc cancels, an empty text is refused with a message. A snippet is a pinned entry, shown with a bold name and its own icon, found by the search and pasted like any entry. The same text as an existing entry turns that entry into the snippet (no duplicate; an empty name keeps its name). A snippet holds plain text only; other formats of such an entry are dropped. "Edit snippet..." (context menu, snippets only) changes name and text; a text another entry already has is refused; changing only the name keeps the text unchanged. Unpin, delete and clear history work as for other entries. | Create a snippet, restart, find it with the search and paste it with Enter; edit it, the new text is pasted; create one with the text of an existing entry, no duplicate appears. | 🟡 ⬜ |
-| P14 | Clearing the search: a ✕ button at the right of the search field, shown only while it has text, empties it. Esc empties the search if it has text, wherever the focus is in the picker; on an empty search Esc closes the picker. After clearing, the full list shows, the top entry is selected and typing goes to the search. Esc while renaming and in dialogs keeps its meaning (cancel). | Type a search, click ✕: full list, top entry selected, typing works. Type again, press Esc: same, the picker stays open; Esc again closes it. | 🟡 ⬜ |
-| P15 | Snippet placeholders: when a snippet is pasted, `{date}` becomes the date (2026-12-19), `{time}` the time (14:05) and `{clipboard}` the text currently on the clipboard (empty without text). Other text in braces stays unchanged. The stored snippet and the preview keep the placeholders. Normal entries are pasted unchanged. | Create the snippet "On {date} at {time}: {clipboard} {x}", copy a word, paste the snippet; date, time and the word arrive, `{x}` stays. | 🟡 ⬜ |
-| P16 | Filter tabs below the search: All, Pinned (includes snippets), Snippets, Images. The filter combines with the search; Alt+1 to 9 count the visible entries. Ctrl+Tab (physical Ctrl on macOS) selects the next filter. Each popup starts with All. | Choose Snippets: only snippets show; type a search: both apply; Ctrl+Tab moves to the next tab; reopen the picker: All is selected. | 🟡 ⬜ |
-| P17 | Edit and paste (Ctrl/Cmd+E and context menu): a dialog shows the text of the entry (a snippet with its placeholders filled in); Paste or Ctrl/Cmd+Enter pastes the edited text as plain text, Esc cancels. The entry stays unchanged. Entries without text: the menu item is greyed out, the shortcut shows a hint (images: see P18). | Ctrl+E on a text entry, change a word, Paste: the edited text arrives, the entry in the list is unchanged. | 🟡 ⬜ |
-| P18 | Text recognition in images (since 2.1): Ctrl/Cmd+E or "Recognize text and paste..." (context menu, instead of "Edit and paste...") on an image entry recognizes German and English text together and opens it in the P17 dialog. Linux: tesseract (`deu+eng`), recommended by the Debian package; macOS: Apple Vision. Runs in the background with the hint "Recognizing text...", the picker stays usable; a second Ctrl+E meanwhile is ignored, closing the picker discards the result, after 30 s it stops with a hint. No text: hint "No text found in this image.", no dialog. Missing tesseract or language data: hint with the apt command, the menu item stays enabled. Line breaks kept, several blank lines become one, trailing blanks removed, hyphenated words not joined. The image goes to tesseract via a pipe (Vision: in memory), nothing on disk; the text is not stored with the image (pasting it creates a normal history entry), the log has the duration only. Images only, not file references or PDFs. | Copy a screenshot with German and English text, Ctrl+E: the text appears in the dialog, correct a word, Paste: it arrives as plain text. Uninstall tesseract-ocr-deu: Ctrl+E shows the install hint. | 🟡 ⬜ |
+| P1  | A global hotkey opens the picker at the mouse position. Default: Super+V on Linux, Cmd+Shift+V on macOS, Win+Alt+V on Windows (Win+V is the Windows clipboard history, Ctrl+Shift+V and Ctrl+Alt+V are used by Office). Configurable on Linux and Windows. On Windows the picker takes the keyboard focus from the active application. Since 2.0 the setting "Open at" offers "last position": the picker opens where it was closed, with its size; a spot on no screen is moved back onto a screen (Qt) or falls back to the mouse pointer. | Press the hotkey while another application is active; the picker appears at the mouse pointer and typing goes to its search. With "last position": move and resize the picker, close it, open it again; it is in the same place and size. | ✅ ⬜ ⬜ (last position 🟡) |
+| P2  | The picker is fully usable by keyboard: typing filters immediately, arrow keys select, Esc (on an empty search, see P14) or a click outside closes; a click on its title bar (to move it) does not. | Operate the picker without touching the mouse. | ✅ ⬜ ⬜ |
+| P3  | Enter performs a direct paste of the selected entry into the previously active application. | With a text editor active: hotkey, select, Enter; the text appears in the editor. | ✅ ⬜ ⬜ |
+| P4  | Shift+Enter pastes the entry as plain text without formatting. | Paste a formatted entry into a word processor with Shift+Enter; no formatting arrives. | ✅ ⬜ ⬜ |
+| P5  | Alt+1 to Alt+9 directly paste the entry at that position. | Alt+2 pastes the second visible entry. | ✅ ⬜ ⬜ |
+| P6  | Delete removes the selected entry. | Press Delete; the entry disappears and stays gone after a restart. | ✅ ⬜ ⬜ |
+| P7  | If direct paste is not possible, the entry is only placed on the clipboard and the user pastes manually. This applies on macOS without the Accessibility permission (the application shows a hint how to grant it) and in Linux terminals (the user presses Ctrl+Shift+V). On Windows, applications running as administrator receive neither the hotkey nor the paste keystroke (UIPI); this is an accepted limit, documented in the README. | Revoke the permission on macOS, select an entry; a hint is shown and Cmd+V pastes the entry. | ✅ ⬜ ⬜ |
+| P8  | The list shows one line per entry: start of the text or thumbnail with dimensions, a type icon, and the time of capture. | Visual check with text, image, file and raw entries. | ✅ ⬜ ⬜ |
+| P9  | A preview pane next to the list shows the selected entry completely: text scrollable, image fitted, file paths for files, the list of formats for application-specific data. | Select one entry of each kind. | ✅ ⬜ ⬜ |
+| P10 | The history window remains reachable from the tray icon (menu bar icon on macOS, notification area on Windows). On macOS the application runs without a Dock icon where possible; a Dock icon is acceptable in version 1. | Open the window from the tray on all platforms. | ✅ ⬜ ⬜ |
+| P11 | An entry can be renamed with F2 or the context menu, inline in its line: Enter saves, Esc cancels. The name has at most 100 characters on one line, surrounding blanks are removed; an empty name restores the automatic text. The name replaces the start of the text in the list (bold); the preview still shows the content. Pasting always uses the content. The search finds name and content. Copying the same content again keeps the name. A name does not protect from removal (pinning does). Databases of older versions are upgraded. | Rename an entry, paste it (the content arrives), search for the name, copy the content again (the name stays), clear the name (the text returns), restart (the name stays). | 🟡 ⬜ ⬜ |
+| P12 | Modern look (since 0.14.0): follows the system light/dark setting and accent colour; rounded, clean styling; two-line rows (bold name or first line, grey snippet or image size or path below, thumbnail or type icon left, time, ★ and Alt+1 to 9 right), 8 to 10 rows visible; own application icon for tray, Debian menu, macOS app and Windows executable. The window frame stays. | Visual check in light and dark mode on all platforms; O6 still met; keyboard operation and pasting unchanged. | 🟡 ⬜ ⬜ |
+| P13 | Snippets: "New snippet..." (tray menu, context menu, Ctrl+N or Cmd+N in the picker) opens a dialog with an optional name (rules of P11) and a required plain text, several lines allowed; Save or Ctrl/Cmd+Enter stores, Esc cancels, an empty text is refused with a message. A snippet is a pinned entry, shown with a bold name and its own icon, found by the search and pasted like any entry. The same text as an existing entry turns that entry into the snippet (no duplicate; an empty name keeps its name). A snippet holds plain text only; other formats of such an entry are dropped. "Edit snippet..." (context menu, snippets only) changes name and text; a text another entry already has is refused; changing only the name keeps the text unchanged. Unpin, delete and clear history work as for other entries. | Create a snippet, restart, find it with the search and paste it with Enter; edit it, the new text is pasted; create one with the text of an existing entry, no duplicate appears. | 🟡 ⬜ ⬜ |
+| P14 | Clearing the search: a ✕ button at the right of the search field, shown only while it has text, empties it. Esc empties the search if it has text, wherever the focus is in the picker; on an empty search Esc closes the picker. After clearing, the full list shows, the top entry is selected and typing goes to the search. Esc while renaming and in dialogs keeps its meaning (cancel). | Type a search, click ✕: full list, top entry selected, typing works. Type again, press Esc: same, the picker stays open; Esc again closes it. | 🟡 ⬜ ⬜ |
+| P15 | Snippet placeholders: when a snippet is pasted, `{date}` becomes the date (2026-12-19), `{time}` the time (14:05) and `{clipboard}` the text currently on the clipboard (empty without text). Other text in braces stays unchanged. The stored snippet and the preview keep the placeholders. Normal entries are pasted unchanged. | Create the snippet "On {date} at {time}: {clipboard} {x}", copy a word, paste the snippet; date, time and the word arrive, `{x}` stays. | 🟡 ⬜ ⬜ |
+| P16 | Filter tabs below the search: All, Pinned (includes snippets), Snippets, Images. The filter combines with the search; Alt+1 to 9 count the visible entries. Ctrl+Tab (physical Ctrl on macOS) selects the next filter. Each popup starts with All. | Choose Snippets: only snippets show; type a search: both apply; Ctrl+Tab moves to the next tab; reopen the picker: All is selected. | 🟡 ⬜ ⬜ |
+| P17 | Edit and paste (Ctrl/Cmd+E and context menu): a dialog shows the text of the entry (a snippet with its placeholders filled in); Paste or Ctrl/Cmd+Enter pastes the edited text as plain text, Esc cancels. The entry stays unchanged. Entries without text: the menu item is greyed out, the shortcut shows a hint (images: see P18). | Ctrl+E on a text entry, change a word, Paste: the edited text arrives, the entry in the list is unchanged. | 🟡 ⬜ ⬜ |
+| P18 | Text recognition in images (since 2.1): Ctrl/Cmd+E or "Recognize text and paste..." (context menu, instead of "Edit and paste...") on an image entry recognizes German and English text together and opens it in the P17 dialog. Linux: tesseract (`deu+eng`), recommended by the Debian package; macOS: Apple Vision; Windows (since 2.2): the built-in Windows OCR in the user's language if it is German or English, else German, else English, whichever is installed (an English engine may misread umlauts). Runs in the background with the hint "Recognizing text...", the picker stays usable; a second Ctrl+E meanwhile is ignored, closing the picker discards the result, after 30 s it stops with a hint. No text: hint "No text found in this image.", no dialog. Missing tesseract or language data: hint with the apt command (Windows: where to add German or English), the menu item stays enabled. Line breaks kept, several blank lines become one, trailing blanks removed, hyphenated words not joined. The image goes to tesseract via a pipe (Vision and Windows OCR: in memory), nothing on disk; the text is not stored with the image (pasting it creates a normal history entry), the log has the duration only. Images only, not file references or PDFs. | Copy a screenshot with German and English text, Ctrl+E: the text appears in the dialog, correct a word, Paste: it arrives as plain text. Uninstall tesseract-ocr-deu: Ctrl+E shows the install hint. | 🟡 ⬜ ⬜ |
 
-Note P1: the hotkey is configurable on Linux; on macOS it is fixed to
-Cmd+Shift+V in version 0.11.0.
+Note P1: the hotkey is configurable on Linux and Windows; on macOS it is fixed
+to Cmd+Shift+V.
 
 Note P11: covered by the self-test; the manual check on the desktop is open.
 Note P12: self-test checks the row parts and the drawing; light and dark were
@@ -126,33 +127,40 @@ a filled-in snippet or an edited text creates a new history entry, like any
 copy.
 Note P18: the self-test covers the tidy-up, the dialog, the hints (no text,
 engine missing, German data missing, error, timeout), the ignored second Ctrl+E and the discarded
-result, with stub engines, plus real recognition of a rendered "Größe ändern /
-Resize" image with tesseract on Debian (passes) and with Vision in the macOS CI
-run. Not covered: the context menu label (the menu blocks offscreen). Not yet
-tried on the desktop or on macOS.
+result, with stub engines, the Windows language choice, plus real recognition
+of a rendered "Größe ändern / Resize" image with tesseract on Debian (passes),
+with Vision in the macOS CI run and with the Windows OCR of the Windows CI run
+(English runner: only "ndern" and "Resize" are required). Not covered: the
+context menu label (the menu blocks offscreen). Not yet tried on the desktop,
+on macOS or on Windows.
+Note Windows (all rows): the code paths for hotkey, paste, focus, autostart and
+OCR are written without a Windows machine; only the self-test of the release
+workflow runs on Windows (offscreen, without hotkey, focus and paste). The
+author tests the zip on Windows 11.
 
 ### 4.4 Protection of sensitive content
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| S1  | Content marked as secret by a password manager is not stored (log line without content). Since 2.0 the setting "Skip passwords from password managers" (on by default) can switch this off. | Copy a password from KeePassXC (Linux) and from a macOS password manager; no entry is created. Switch the setting off: the password is recorded; on again: it is not. | ✅ ⬜ (switch 🟡) |
-| S2  | A pause switch in the tray menu stops recording. The tray icon shows the paused state. The pause lasts until resumed manually, including across restarts. | Pause, copy text, restart; nothing was recorded and the application is still paused. | ✅ ⬜ |
-| S3  | "Clear history" in the tray menu asks for confirmation once and removes all unpinned entries. | Clear; only pinned entries remain. | ✅ ⬜ |
-| S4  | Deleted data is physically removed from the database file, not only hidden. | Copy a unique marker string, delete the entry, search the database file for the string; it is not found. | ✅ ⬜ |
-| S5  | The data folder is readable by the owning user only. | Folder permissions are `700` on Linux and macOS. | ✅ ⬜ |
-| S6  | The copied content in the database (text, names, previews, thumbnails, all formats) is encrypted (AES-256-GCM). The random key lives in the system keyring (Secret Service, macOS Keychain), no extra password. Older databases are encrypted once at start. Without a keyring nothing is recorded and the user is told; with a wrong key the old file is moved aside and a new history starts. Not encrypted: count, times, pinned flag, MIME types. | Copy a unique marker string, search the database file for it; it is not found. Restart; the history is readable. | 🟡 ⬜ |
+| S1  | Content marked as secret by a password manager is not stored (log line without content). On Windows also content with `CanIncludeInClipboardHistory` set to 0 (since 2.2). Since 2.0 the setting "Skip passwords from password managers" (on by default) can switch this off. | Copy a password from KeePassXC (Linux), from a macOS password manager and from a Windows password manager; no entry is created. Switch the setting off: the password is recorded; on again: it is not. | ✅ ⬜ ⬜ (switch 🟡) |
+| S2  | A pause switch in the tray menu stops recording. The tray icon shows the paused state. The pause lasts until resumed manually, including across restarts. | Pause, copy text, restart; nothing was recorded and the application is still paused. | ✅ ⬜ ⬜ |
+| S3  | "Clear history" in the tray menu asks for confirmation once and removes all unpinned entries. | Clear; only pinned entries remain. | ✅ ⬜ ⬜ |
+| S4  | Deleted data is physically removed from the database file, not only hidden. | Copy a unique marker string, delete the entry, search the database file for the string; it is not found. | ✅ ⬜ ⬜ |
+| S5  | The data folder is readable by the owning user only. | Folder permissions are `700` on Linux and macOS. On Windows the folder is in `%APPDATA%`, protected by the default permissions of the user profile (no own ACL code). | ✅ ⬜ ⬜ |
+| S6  | The copied content in the database (text, names, previews, thumbnails, all formats) is encrypted (AES-256-GCM). The random key lives in the system keyring (Secret Service, macOS Keychain, Windows Credential Manager), no extra password. Older databases are encrypted once at start. Without a keyring nothing is recorded and the user is told; with a wrong key the old file is moved aside and a new history starts. Not encrypted: count, times, pinned flag, MIME types. | Copy a unique marker string, search the database file for it; it is not found. Restart; the history is readable. | 🟡 ⬜ ⬜ |
 
 ### 4.5 Operation
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| O1  | A settings dialog, opened from the tray menu, sets history size, size limit per entry, hotkey, autostart, skipping passwords (S1) and where the picker opens (P1). Settings are stored in a configuration file in the user's folder. | Change each setting, restart; the values are kept and effective. | ✅ ⬜ |
-| O2  | Autostart at login can be switched on and off; the application creates and removes the autostart entry itself. | Enable, log out and in; the application is running. Disable; it is not. | 🟡 ⬜ |
-| O3  | Only one instance runs. Starting a second one opens the window of the running instance. | Start twice; one tray icon, the window comes to the front. | ✅ ⬜ |
-| O4  | The log file records start, stop, errors and skipped content, never copied content. Its size is limited by rotation. | Inspect the log after a test session; no copied text is present. | ✅ ⬜ |
-| O5  | Installation from source: system packages via `apt` on Debian, a Python environment via `pip` on macOS. The README describes both. | Fresh install on both platforms following the README only. | 🟡 ⬜ |
-| O6  | The picker opens without noticeable delay; guide value below 0.3 seconds with a full history. | Measure with 500 entries. | 🟡 ⬜ |
-| O7  | When idle the application uses no noticeable CPU; guide value below 1 %. | Observe in the system monitor for one minute on both platforms. | 🟡 ⬜ |
+| O1  | A settings dialog, opened from the tray menu, sets history size, size limit per entry, hotkey, autostart, skipping passwords (S1) and where the picker opens (P1). Settings are stored in a configuration file in the user's folder. | Change each setting, restart; the values are kept and effective. | ✅ ⬜ ⬜ |
+| O2  | Autostart at login can be switched on and off; the application creates and removes the autostart entry itself (Windows: the value `Clipboard` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`). | Enable, log out and in; the application is running. Disable; it is not. | 🟡 ⬜ ⬜ |
+| O3  | Only one instance runs. Starting a second one opens the window of the running instance. | Start twice; one tray icon, the window comes to the front. | ✅ ⬜ ⬜ |
+| O4  | The log file records start, stop, errors and skipped content, never copied content. Its size is limited by rotation. | Inspect the log after a test session; no copied text is present. | ✅ ⬜ ⬜ |
+| O5  | Installation from source: system packages via `apt` on Debian, a Python environment via `pip` on macOS and Windows. The README describes them. | Fresh install on all platforms following the README only. | 🟡 ⬜ ⬜ |
+| O6  | The picker opens without noticeable delay; guide value below 0.3 seconds with a full history. | Measure with 500 entries. | 🟡 ⬜ ⬜ |
+| O7  | When idle the application uses no noticeable CPU; guide value below 1 %. | Observe in the system monitor for one minute on all platforms. | 🟡 ⬜ ⬜ |
+| O8  | Windows 11 x64 portable build (since 2.2, was wish W1): GitHub Actions builds `Clipboard-<version>-windows.zip` with the folder `Clipboard\` (no version in the name) containing `Clipboard.exe`, after the self-test passed on a Windows runner. No installer, no Start menu entry, not signed (the README explains the SmartScreen warning, pinning, updating and removal). Only the program is portable: data, settings and log are in `%APPDATA%\Clipboard`, the key in the Windows Credential Manager. Moving the folder needs "Start at login" to be ticked again. | Unzip, start `Clipboard.exe` past SmartScreen, copy and paste with Win+Alt+V; replace the folder with a newer zip, the history is still there. | – – ⬜ |
 
 Notes on 🟡 (Debian):
 
@@ -160,8 +168,9 @@ Notes on 🟡 (Debian):
   has not been tried.
 - O5: the README describes both installs; a fresh install following only the
   README has not been done. Since 0.12.0 GitHub also builds ready packages on
-  each version tag (Debian `.deb`, macOS `.app` in a `.dmg`, see W2); the
-  `.deb` is built locally, the first run on GitHub is not checked yet.
+  each version tag (Debian `.deb`, macOS `.app` in a `.dmg`, see W2; since
+  1.2.0 the Windows zip, see O8); the `.deb` is built locally, the first run on
+  GitHub is not checked yet.
 - O6: measured without a display (review of milestone 3): 0.05 to 0.10 s with
   500 entries. Not measured on the X11 desktop.
 - S6: the self-test covers encryption, migration of an old database, the
@@ -180,7 +189,7 @@ not tested on a Mac yet).
 
 | ID  | Wish |
 |-----|------|
-| W1  | Windows 11 portable build: one folder, data stored next to the executable. |
+| W1  | Moved to O8 in 2.2 (data in `%APPDATA%`, not next to the executable). |
 | W2  | 🟡 Packaged macOS application (`.app`), so that the Accessibility permission belongs to the application itself. |
 | W3  | Exclude selected applications from recording. |
 | W4  | Moved to S6 in 1.4. |
@@ -201,6 +210,10 @@ not tested on a Mac yet).
   while the application runs from source. The packaged app is only ad-hoc
   signed: macOS warns on the first start and asks for the permissions again
   after each update. A Developer ID signature would remove both.
+- On Windows the zip is not signed: SmartScreen warns on the first start and
+  antivirus programs may flag the PyInstaller executable. Windows running as
+  administrator get neither the hotkey nor the paste keystroke (UIPI);
+  Clipboard itself must not run as administrator.
 - PyQt6 is licensed under the GPL. Clipboard is published under the GPL v3 in a
   public repository, so the packages may bundle PyQt6.
 
@@ -211,15 +224,16 @@ not tested on a Mac yet).
 | 1   | Technical spike: global hotkey and simulated paste on both platforms. | P1 and P3 work in a minimal test program on Debian and macOS. If macOS fails, the approach is decided anew before further work. | ✅ Debian (0.2.0), reviewed (0.7.0). ⬜ macOS: deferred, permission unsolved. |
 | 2   | Core functions: picker with keyboard operation, preview, pinning, plain-text paste, delete, pause. | Sections 4.1 to 4.4 pass. | ✅ Debian (0.8.0), reviewed (0.9.0). ⬜ macOS. |
 | 3   | Operation: settings dialog, autostart, single instance, log rotation, README. | Section 4.5 passes. | ✅ Debian (0.10.0), reviewed (0.11.0), open points under 4.5. ⬜ macOS. |
+| 4   | Windows 11 port (1.2.0): all features of 1.1.0, portable zip (O8). | Section 4 passes on Windows 11. | 🔧 implemented and reviewed, ⬜ tested on Windows. |
 
 After each milestone an independent code review is carried out.
 
 ## 8. Acceptance
 
-- Every mandatory requirement is checked manually by the author on Debian 13
-  and on macOS using its acceptance check.
+- Every mandatory requirement is checked manually by the author on Debian 13,
+  on macOS and on Windows 11 using its acceptance check.
 - The logic (storing, duplicates, trimming, pinning, deleting) is covered by
-  the automated self-test (`--selftest`), which must pass on both platforms.
-  Status: passes on Debian; not yet run on macOS.
+  the automated self-test (`--selftest`), which must pass on all platforms.
+  Status: passes on Debian; runs in the release workflow on macOS and Windows.
 - Version 1 is accepted when all checks in section 4 pass. Status: not yet
-  accepted (macOS open, 🟡 items under 4.5).
+  accepted (macOS and Windows open, 🟡 items under 4.5).
