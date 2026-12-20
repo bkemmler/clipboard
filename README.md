@@ -392,11 +392,16 @@ clipboard anyway.
 - Content larger than the size limit (default 20 MB, all formats together) is
   not recorded; the log gets one line with the size, never the content.
 - Copied files are stored as references (paths), not their contents.
+- Windows: formats tied to the source program or the copy action (OLE data,
+  Explorer's cut/copy flag) are not stored, so a restored file entry is always
+  pasted as a copy, never as a move.
 - The wait before the paste keystroke (`PASTE_DELAY_MS`, 150 ms) is a
   constant in the script.
 - Single instance uses the local socket `Clipboard.sock` in the per-user
   runtime folder (`$XDG_RUNTIME_DIR` on Linux), on Windows the named pipe
-  `Clipboard-<user name>`. If it cannot be created, the
+  `Clipboard-<user name>`. The pipe is machine-wide: if the same user is
+  logged in twice (console and Remote Desktop), a start in the second session
+  opens the window in the first one. If it cannot be created, the
   log says so and the app runs without the check. Two starts within about half
   a second can both run.
 - Lowering the history size removes the oldest unpinned entries with the next

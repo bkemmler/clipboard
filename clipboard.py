@@ -6,7 +6,9 @@ Changelog:
   1.2.0  2026-12-20  Windows 11 (W1): hotkey Win+Alt+V and paste via pynput, the picker takes the focus from the
                      front app, start at login via HKCU\\...\\Run, single instance via a named pipe, text
                      recognition with the built-in Windows OCR in the user's language (German or English),
-                     content with CanIncludeInClipboardHistory=0 is skipped like password-manager content (S1).
+                     content with CanIncludeInClipboardHistory=0 is skipped like password-manager content (S1),
+                     process-bound Windows formats (OLE data, Preferred DropEffect) are not stored, file paths
+                     are shown with native separators.
   1.1.0  2026-12-20  Text recognition (P18): Ctrl/Cmd+E or "Recognize text and paste..." on an image entry reads
                      its German and English text (tesseract on Linux, Apple Vision on macOS) in the background and
                      opens it in the "Edit and paste" dialog. Nothing is written to disk or stored, the log gets
@@ -99,7 +101,7 @@ import time
 import keyring
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QPoint, QRect, QSettings, QSize, QStandardPaths,
+from PyQt6.QtCore import (QBuffer, QByteArray, QDir, QEvent, QIODevice, QMimeData, QPoint, QRect, QSettings, QSize, QStandardPaths,
                           Qt, QTimer, QUrl, pyqtSignal)
 from PyQt6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPalette,
                          QPixmap, QShortcut)
@@ -119,6 +121,10 @@ MAX_ENTRY_BYTES = MAX_ENTRY_MB * 1024 * 1024
 SECRET_MARKERS = ("x-kde-passwordManagerHint", "ConcealedType",
                   "ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore")
 OPT_OUT = "CanIncludeInClipboardHistory"  # Windows: counts as secret only with the value 0 (a 4-byte DWORD)
+# Windows formats bound to the source process or the copy action: stale or harmful when pasted later
+# (Preferred DropEffect would turn a restored Explorer "cut" into a move). Other registered formats stay (C5).
+WIN_TRANSIENT = ("Ole Private Data", "Object Descriptor", "Link Source", "Link Source Descriptor", "DataObject",
+                 "Embed Source", "Preferred DropEffect", OPT_OUT)
 MAC = sys.platform == "darwin"
 WIN = sys.platform == "win32"
 # Display text; on Linux and Windows also the pynput syntax (<cmd> = Super/Windows key). macOS checks it in
@@ -300,7 +306,8 @@ def png_bytes(img):
 def local_paths(uri_list):
     """Local file paths of a text/uri-list; other URLs (http, smb) are left out."""
     uris = bytes(uri_list).decode("utf-8", "replace").split()
-    return [path for path in (QUrl(u).toLocalFile() for u in uris if not u.startswith("#")) if path]
+    # Native separators: toLocalFile() gives C:/... on Windows, shown as C:\... like Explorer does
+    return [QDir.toNativeSeparators(path) for path in (QUrl(u).toLocalFile() for u in uris if not u.startswith("#")) if path]
 
 
 def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY_BYTES, skip_secrets=True):
@@ -323,6 +330,8 @@ def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY
     for name in names:
         # No "/" = X11 housekeeping target. x-qt-image is Qt-internal, text is kept in its own column.
         if "/" not in name or name == "application/x-qt-image" or (has_text and name.startswith("text/plain")):
+            continue
+        if any(name.endswith(f'value="{t}"') for t in WIN_TRANSIENT):
             continue
         data = bytes(md.data(name))
         if data:
@@ -1893,8 +1902,11 @@ def selftest(app):
     assert count("dect(text)='pw skipped'") == 0 and win.last == "secret"
     opt_out = f'application/x-qt-windows-mime;value="{OPT_OUT}"'  # how Qt names the Windows format
     copy(text_md("opted out", **{opt_out: bytes(4)}))
-    copy(text_md("opted in", **{opt_out: b"\x01\0\0\0"}))
+    copy(text_md("opted in", **{opt_out: b"\x01\0\0\0", 'application/x-qt-windows-mime;value="Preferred DropEffect"':
+                                b"\x02\0\0\0", 'application/x-qt-windows-mime;value="Rich Text Format"': b"{\\rtf1}"}))
     assert count("dect(text)='opted out'") == 0 and count("dect(text)='opted in'") == 1, "only the value 0 skips"
+    kept = [m for (m,) in db.execute("SELECT mime FROM formats JOIN items ON id=item_id WHERE dect(text)='opted in'")]
+    assert kept == ['application/x-qt-windows-mime;value="Rich Text Format"'], f"transient formats stored: {kept}"
     with db:
         db.execute("DELETE FROM items WHERE dect(text) IN ('pw stored', 'opted in')")
 

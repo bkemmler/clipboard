@@ -10,7 +10,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd -W)"  # C:/... form, native Python does not understand /c/...
 out="${1:-$root/dist}"
-version="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$root/clipboard.py")"
+version="$(sed -n 's/^VERSION = "\(.*\)"\r\?$/\1/p' "$root/clipboard.py")"
 [ -n "$version" ] || { echo "ERROR: no VERSION line in clipboard.py" >&2; exit 1; }
 
 work="$(cygpath -m "$(mktemp -d)")"
