@@ -72,6 +72,7 @@ jobs:
       - name: Tag matches VERSION
         run: grep -qx "VERSION = \"${GITHUB_REF_NAME#v}\"" clipboard.py
       - name: Self-test
+        timeout-minutes: 10  # a dialog left open hangs the offscreen test instead of failing it
         run: python clipboard.py --selftest
       - name: Build .zip
         run: bash packaging/build-win.sh dist

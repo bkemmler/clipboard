@@ -2144,7 +2144,13 @@ def selftest(app):
     sample = QImage(560, 140, QImage.Format.Format_RGB32)
     sample.fill(Qt.GlobalColor.white)
     painter = QPainter(sample)
-    painter.setFont(QFont("Helvetica" if MAC else "Segoe UI" if WIN else "DejaVu Sans", 28))
+    family = "Helvetica" if MAC else "DejaVu Sans"
+    if WIN:  # offscreen Qt on Windows has no fonts; loaded only here, as all fonts at start hung a dialog test
+        from PyQt6.QtGui import QFontDatabase
+        loaded = QFontDatabase.applicationFontFamilies(QFontDatabase.addApplicationFont(
+            os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "segoeui.ttf")))
+        family = loaded[0] if loaded else "Segoe UI"
+    painter.setFont(QFont(family, 28))
     painter.setPen(Qt.GlobalColor.black)
     painter.drawText(QRect(20, 10, 520, 120), Qt.AlignmentFlag.AlignLeft, "Größe ändern\nResize")
     painter.end()
@@ -2222,8 +2228,6 @@ def main():
     args = parser.parse_args()
     if args.selftest:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        if WIN:  # offscreen on Windows reads fonts only from this folder, else the OCR sample stays blank
-            os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"))
     # Plugins built for another Qt installation abort the process, so only PyQt6's own are used.
     ignored = {name: os.environ.pop(name) for name in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH")
                if name in os.environ}
