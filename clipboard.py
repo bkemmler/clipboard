@@ -2148,6 +2148,9 @@ def selftest(app):
     painter.setPen(Qt.GlobalColor.black)
     painter.drawText(QRect(20, 10, 520, 120), Qt.AlignmentFlag.AlignLeft, "Größe ändern\nResize")
     painter.end()
+    blank = QImage(sample.size(), sample.format())
+    blank.fill(Qt.GlobalColor.white)
+    assert sample != blank, "OCR sample is blank: Qt found no font (offscreen), not an OCR error"
     try:
         found = tidy_ocr(ocr_image(png_bytes(sample)))
         assert "Resize" in found and ("Größe" in found or WIN and "ndern" in found), f"real OCR found {found!r}"
@@ -2219,6 +2222,8 @@ def main():
     args = parser.parse_args()
     if args.selftest:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        if WIN:  # offscreen on Windows reads fonts only from this folder, else the OCR sample stays blank
+            os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"))
     # Plugins built for another Qt installation abort the process, so only PyQt6's own are used.
     ignored = {name: os.environ.pop(name) for name in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH")
                if name in os.environ}
