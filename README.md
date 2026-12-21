@@ -14,6 +14,12 @@ other formats the source application offers) and keeps the last 500 entries
 plus any pinned ones. A global hotkey opens the history at the mouse pointer;
 Enter pastes the selected entry straight into the application you were working in.
 
+![The picker: search, filter tabs, pinned entries and snippets on top, preview on the right](docs/picker.png)
+
+![An image entry with its preview](docs/picker-image.png)
+
+The screenshots show made-up sample data (Linux, light theme).
+
 ## Installation from a release
 
 Download the files from the **Releases** page of
@@ -302,6 +308,8 @@ stores it, Esc cancels. An empty text is refused with a message.
 
 ### Settings dialog
 
+![The settings dialog](docs/settings.png)
+
 | Field                 | Meaning                                                              |
 |-----------------------|----------------------------------------------------------------------|
 | History size          | Unpinned entries kept, 100 to 500. Applies with the next copy.       |
@@ -476,6 +484,16 @@ the Windows one the source packages listed under Requirements plus
 `pyinstaller pillow`). The macOS app gets an ad-hoc signature
 only; signing with a Developer ID and notarizing needs an Apple developer
 account.
+
+### Updating the screenshots
+
+`docs/screenshots.py` renders `docs/picker.png`, `docs/picker-image.png` and
+`docs/settings.png` offscreen with made-up data; the real history, settings and
+keyring are not touched. Run it after visible changes to the window:
+
+```bash
+python3 docs/screenshots.py
+```
 
 ### Locking down the repository
 
