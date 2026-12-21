@@ -75,8 +75,24 @@ holds only the program.
 
 ### macOS: "Direct paste is off" after allowing the permissions
 
-If the picker still shows "Direct paste is off" and Cmd+Shift+V does nothing,
-the log has the line `Global hotkey <cmd>+<shift>+v unavailable`:
+The script `mac-permissions.sh` in this repository runs the checks and the fix
+below. Without a parameter it only checks; `--fix` quits Clipboard, resets its
+permissions, removes the quarantine, starts it, waits while you allow both
+permissions, restarts it and checks again. It prints OK or PROBLEM per check,
+exits with 1 if a problem is left and appends its output to
+`~/Library/Logs/clipboard-permissions.log`.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/bkemmler/clipboard/main/mac-permissions.sh
+```
+
+```bash
+bash mac-permissions.sh --fix
+```
+
+The manual way: if the picker still shows "Direct paste is off" and
+Cmd+Shift+V does nothing, the log has the line
+`Global hotkey <cmd>+<shift>+v unavailable`:
 
 ```bash
 tail -n 3 ~/Library/Application\ Support/Clipboard/clipboard.log
