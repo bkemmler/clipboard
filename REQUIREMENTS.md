@@ -1,7 +1,10 @@
 # Clipboard - Requirements Specification
 
-Version 2.2, 2026-12-20. Status: agreed. Implementation status as of
-Clipboard 1.2.0. New in 2.2: Windows 11 is a must platform (O8, was wish W1),
+Version 2.3, 2026-12-22. Status: agreed. Implementation status as of
+Clipboard 1.3.0. New in 2.3: Linux terminals get Ctrl+Shift+V (P7, was wish
+W7), paste transformed (P19), open links and files (P20), save an image (P21),
+the macOS permission window (O9), new wishes W11 to W13.
+New in 2.2: Windows 11 is a must platform (O8, was wish W1),
 third status column for Windows, the Rust rewrite option is dropped.
 New in 2.1: text recognition in images (P18), new wish W10.
 New in 2.0: S1 can be switched off, P1 can open at the last
@@ -87,7 +90,7 @@ line; accepted by the author.
 | P4  | Shift+Enter pastes the entry as plain text without formatting. | Paste a formatted entry into a word processor with Shift+Enter; no formatting arrives. | ✅ ⬜ ⬜ |
 | P5  | Alt+1 to Alt+9 directly paste the entry at that position. | Alt+2 pastes the second visible entry. | ✅ ⬜ ⬜ |
 | P6  | Delete removes the selected entry. | Press Delete; the entry disappears and stays gone after a restart. | ✅ ⬜ ⬜ |
-| P7  | If direct paste is not possible, the entry is only placed on the clipboard and the user pastes manually. This applies on macOS without the Accessibility permission (the application shows a hint how to grant it) and in Linux terminals (the user presses Ctrl+Shift+V). On Windows, applications running as administrator receive neither the hotkey nor the paste keystroke (UIPI); this is an accepted limit, documented in the README. | Revoke the permission on macOS, select an entry; a hint is shown and Cmd+V pastes the entry. | ✅ ⬜ ⬜ |
+| P7  | If direct paste is not possible, the entry is only placed on the clipboard and the user pastes manually. This applies on macOS without the Accessibility permission (the application shows a hint how to grant it). Linux terminals get Ctrl+Shift+V instead of Ctrl+V (since 2.3, was wish W7): the active window is recognized by its window class from a fixed list, without a setting. Terminals inside other programs (e.g. VS Code) and terminals that do not know Ctrl+Shift+V (xterm) are not on the list; there the user pastes manually. On Windows, applications running as administrator receive neither the hotkey nor the paste keystroke (UIPI); this is an accepted limit, documented in the README. | Revoke the permission on macOS, select an entry; a hint is shown and Cmd+V pastes the entry. Linux: with GNOME Terminal active, hotkey, Enter; the text arrives. | ✅ ⬜ ⬜ (terminals 🟡 – –) |
 | P8  | The list shows one line per entry: start of the text or thumbnail with dimensions, a type icon, and the time of capture. | Visual check with text, image, file and raw entries. | ✅ ⬜ ⬜ |
 | P9  | A preview pane next to the list shows the selected entry completely: text scrollable, image fitted, file paths for files, the list of formats for application-specific data. | Select one entry of each kind. | ✅ ⬜ ⬜ |
 | P10 | The history window remains reachable from the tray icon (menu bar icon on macOS, notification area on Windows). On macOS the application runs without a Dock icon where possible; a Dock icon is acceptable in version 1. | Open the window from the tray on all platforms. | ✅ ⬜ ⬜ |
@@ -99,6 +102,9 @@ line; accepted by the author.
 | P16 | Filter tabs below the search: All, Pinned (includes snippets), Snippets, Images. The filter combines with the search; Alt+1 to 9 count the visible entries. Ctrl+Tab (physical Ctrl on macOS) selects the next filter. Each popup starts with All. | Choose Snippets: only snippets show; type a search: both apply; Ctrl+Tab moves to the next tab; reopen the picker: All is selected. | 🟡 ⬜ ⬜ |
 | P17 | Edit and paste (Ctrl/Cmd+E and context menu): a dialog shows the text of the entry (a snippet with its placeholders filled in); Paste or Ctrl/Cmd+Enter pastes the edited text as plain text, Esc cancels. The entry stays unchanged. Entries without text: the menu item is greyed out, the shortcut shows a hint (images: see P18). | Ctrl+E on a text entry, change a word, Paste: the edited text arrives, the entry in the list is unchanged. | 🟡 ⬜ ⬜ |
 | P18 | Text recognition in images (since 2.1): Ctrl/Cmd+E or "Recognize text and paste..." (context menu, instead of "Edit and paste...") on an image entry recognizes German and English text together and opens it in the P17 dialog. Linux: tesseract (`deu+eng`), recommended by the Debian package; macOS: Apple Vision; Windows (since 2.2): the built-in Windows OCR in the user's language if it is German or English, else German, else English, whichever is installed (an English engine may misread umlauts). Runs in the background with the hint "Recognizing text...", the picker stays usable; a second Ctrl+E meanwhile is ignored, closing the picker discards the result, after 30 s it stops with a hint. No text: hint "No text found in this image.", no dialog. Missing tesseract or language data: hint with the apt command (Windows: where to add German or English), the menu item stays enabled. Line breaks kept, several blank lines become one, trailing blanks removed, hyphenated words not joined. The image goes to tesseract via a pipe (Vision and Windows OCR: in memory), nothing on disk; the text is not stored with the image (pasting it creates a normal history entry), the log has the duration only. Images only, not file references or PDFs. | Copy a screenshot with German and English text, Ctrl+E: the text appears in the dialog, correct a word, Paste: it arrives as plain text. Uninstall tesseract-ocr-deu: Ctrl+E shows the install hint. | 🟡 ⬜ ⬜ |
+| P19 | Paste transformed (since 2.3): the context submenu "Paste transformed" pastes the text of an entry directly as plain text after one conversion: UPPERCASE, lowercase, Trim whitespace (blanks at both ends of each line, repeated blanks, blank lines at start and end), Join lines (line breaks become blanks; blank lines between paragraphs are kept, hyphenated words are not joined), Format JSON, Minify JSON (both keep numbers, key order and duplicate keys as written). The entry stays unchanged. Invalid JSON: hint, nothing is pasted. No shortcuts. | Right click a text entry, Paste transformed > UPPERCASE: the text arrives in capitals, the entry is unchanged. Format JSON on normal text: a hint, nothing arrives. | 🟡 ⬜ ⬜ |
+| P20 | Open (since 2.3): "Open" (Ctrl/Cmd+O and context menu) opens an entry whose whole text is one `http`, `https` or `mailto` link, or an entry with a single existing file or folder, in the default application. Other protocols are not opened, as they can start programs. Programs and scripts are not opened either (hint). "Show in folder" (file entries) opens the folder, on macOS and Windows with the file selected. | Ctrl+O on a copied web address opens the browser; on a copied PDF the PDF viewer; on a copied `.sh` or `.exe` only a hint shows, Show in folder works. | 🟡 ⬜ ⬜ |
+| P21 | Save image (since 2.3): "Save image as..." (Ctrl/Cmd+S and context menu) saves the image of an entry as PNG. The dialog starts in the Pictures folder with a name from the capture time (`Clipboard-2026-12-22-140500.png`). The saved file is not encrypted (README). | Copy a screenshot, Ctrl+S, Save: the PNG opens in an image viewer. | 🟡 ⬜ ⬜ |
 
 Note P1: the hotkey is configurable on Linux and Windows; on macOS it is fixed
 to Cmd+Shift+V.
@@ -133,6 +139,10 @@ with Vision in the macOS CI run and with the Windows OCR of the Windows CI run
 (English runner: only "ndern" and "Resize" are required). Not covered: the
 context menu label (the menu blocks offscreen). Not yet tried on the desktop,
 on macOS or on Windows.
+Note P7 (terminals), P19 to P21: the self-test covers the window class list, the
+conversions, which links and files may be opened, the menu entries and saving
+to a file. Not covered: reading the class of the real active window and the
+Ctrl+Shift+V keystroke, the real browser, file manager and save dialog.
 Note Windows (all rows): the code paths for hotkey, paste, focus, autostart and
 OCR are written without a Windows machine; only the self-test of the release
 workflow runs on Windows (offscreen, without hotkey, focus and paste). The
@@ -161,6 +171,7 @@ author tests the zip on Windows 11.
 | O6  | The picker opens without noticeable delay; guide value below 0.3 seconds with a full history. | Measure with 500 entries. | 🟡 ⬜ ⬜ |
 | O7  | When idle the application uses no noticeable CPU; guide value below 1 %. | Observe in the system monitor for one minute on all platforms. | 🟡 ⬜ ⬜ |
 | O8  | Windows 11 x64 portable build (since 2.2, was wish W1): GitHub Actions builds `Clipboard-<version>-windows.zip` with the folder `Clipboard\` (no version in the name) containing `Clipboard.exe`, after the self-test passed on a Windows runner. No installer, no Start menu entry, not signed (the README explains the SmartScreen warning, pinning, updating and removal). Only the program is portable: data, settings and log are in `%APPDATA%\Clipboard`, the key in the Windows Credential Manager. Moving the folder needs "Start at login" to be ticked again. | Unzip, start `Clipboard.exe` past SmartScreen, copy and paste with Win+Alt+V; replace the folder with a newer zip, the history is still there. | – – ⬜ |
+| O9  | macOS permissions (since 2.3): every start checks Accessibility and Input Monitoring. If one is missing, a window lists both with their status and a button to the settings page of each, and macOS is asked for the missing ones, so that the application appears in both lists. The status refreshes every 2 seconds; once allowed, hotkey and direct paste start without a restart. "Restart Clipboard" covers the case that macOS applies a permission only to a new start. "Later" closes the window until the next start; the tray menu entry "Permissions..." (macOS only) opens it at any time. | Remove both permissions, start: the window opens, allow both: the status changes to allowed and Cmd+Shift+V works. Start again: no window. | – ⬜ – |
 
 Notes on 🟡 (Debian):
 
@@ -179,6 +190,9 @@ Notes on 🟡 (Debian):
   encryption, offscreen: 0.06 to 0.08 s with 500 entries.
 - O7: measured without a display: 0.004 % CPU over 30 s idle. Not observed in
   the system monitor.
+- O9: the self-test covers the window with a stub for the permission check, and
+  on the macOS runner that the system functions answer. Whether macOS reports a
+  new permission to the running application is only known after a test on a Mac.
 - macOS O7 is at risk: polling may re-encode an image on every poll
   (fix planned with `changeCount`).
 
@@ -195,10 +209,13 @@ not tested on a Mac yet).
 | W4  | Moved to S6 in 1.4. |
 | W5  | Moved to P13 in 1.5. |
 | W6  | Moved to P17 in 2.0. |
-| W7  | Detect terminals on Linux and send Ctrl+Shift+V automatically. |
+| W7  | Moved to P7 in 2.3. |
 | W8  | Import and export of snippets (e.g. a text or JSON file). |
 | W9  | Delete unpinned entries automatically after N days (configurable, off by default). |
 | W10 | Recognize the text of images automatically when copied and store it (encrypted), so the search finds text in pictures. |
+| W11 | Select several entries and paste them together. |
+| W12 | Undo the last delete (must fit S4: deleted data is physically removed). |
+| W13 | Snippets with input fields that are asked for when pasting, e.g. `{input:Name}`. |
 
 ## 6. Known limits accepted for version 1
 

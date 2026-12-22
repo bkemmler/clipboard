@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS, Windows 11).
 
-Version: 1.2.0
+Version: 1.3.0
 Changelog:
+  1.3.0  2026-12-22  Linux terminals get Ctrl+Shift+V instead of Ctrl+V, recognized by their window class (P7).
+                     "Paste transformed" in the context menu: upper/lower case, trim, join lines, format and minify
+                     JSON (P19). "Open" (Ctrl/Cmd+O) for a web or mail link or a single file, "Show in folder";
+                     programs and scripts are never opened (P20). "Save image as..." (Ctrl/Cmd+S) as PNG (P21).
+                     macOS: a window at start lists missing permissions with buttons to the settings pages and
+                     turns the hotkey on once they are allowed; tray menu "Permissions..." (O9).
   1.2.0  2026-12-20  Windows 11 (W1): hotkey Win+Alt+V and paste via pynput, the picker takes the focus from the
                      front app, start at login via HKCU\\...\\Run, single instance via a named pipe, text
                      recognition with the built-in Windows OCR in the user's language (German or English),
@@ -87,10 +93,12 @@ Requires: Python 3.9+, PyQt6, cryptography, keyring, pynput (Linux, Windows) or 
 import argparse
 import hashlib
 import hmac
+import json
 import logging
 import logging.handlers
 import os
 import plistlib
+import re
 import sqlite3
 import subprocess
 import sys
@@ -101,18 +109,18 @@ import time
 import keyring
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from PyQt6.QtCore import (QBuffer, QByteArray, QDir, QEvent, QIODevice, QMimeData, QPoint, QRect, QSettings, QSize, QStandardPaths,
-                          Qt, QTimer, QUrl, pyqtSignal)
-from PyQt6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPalette,
+from PyQt6.QtCore import (QBuffer, QByteArray, QDir, QEvent, QIODevice, QMimeData, QMimeDatabase, QPoint, QRect,
+                          QSaveFile, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, pyqtSignal)
+from PyQt6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPalette,
                          QPixmap, QShortcut)
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                             QFormLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+                             QFileDialog, QFormLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
                              QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QStackedWidget, QStyle,
                              QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabBar, QToolButton,
                              QVBoxLayout, QWidget)
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -134,11 +142,31 @@ HOTKEY = "<cmd>+<shift>+v" if MAC else "<cmd>+<alt>+v" if WIN else "<cmd>+v"
 PASTE_DELAY_MS = 150
 MAX_NAME = 100  # characters of an entry name (rename)
 PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V. To turn it on, allow "
-              "Accessibility and Input Monitoring for the program that runs Clipboard in System Settings > "
-              "Privacy & Security, then restart Clipboard." if MAC else
+              "Accessibility and Input Monitoring: tray menu > Permissions..." if MAC else
               "Direct paste is off (see clipboard.log): the entry goes to the clipboard, press Ctrl+V.")
 # P16: filter tabs of the picker and their SQL condition (Pinned includes snippets, Images includes text+image)
 FILTERS = (("All", "1"), ("Pinned", "(pinned=1 OR snippet=1)"), ("Snippets", "snippet=1"), ("Images", "thumb IS NOT NULL"))
+# P7: window classes (lower case) of Linux terminals that paste with Ctrl+Shift+V. Not xterm, urxvt and st: they do not
+# know it. shortcut: fixed list, make it a setting if users miss their terminal
+TERMINALS = frozenset((
+    "alacritty", "com.mitchellh.ghostty", "com.raggesilver.blackbox", "cool-retro-term", "deepin-terminal",
+    "gnome-terminal", "gnome-terminal-server", "guake", "kgx", "kitty", "konsole", "lxterminal", "mate-terminal",
+    "org.gnome.console", "org.gnome.ptyxis", "org.wezfurlong.wezterm", "ptyxis", "qterminal", "terminator", "tilda",
+    "tilix", "xfce4-terminal", "yakuake"))
+# P20: files that run code when opened are only shown in their folder
+PROGRAMS = frozenset((
+    # Windows
+    "appinstaller", "application", "appref-ms", "appx", "appxbundle", "bat", "chm", "cmd", "com", "cpl", "diagcab",
+    "exe", "gadget", "hta", "inf", "js", "jse", "library-ms", "lnk", "msc", "msi", "msix", "msixbundle", "msp", "mst",
+    "pif", "ps1", "psm1", "rdp", "reg", "scf", "scr", "search-ms", "searchconnector-ms", "settingcontent-ms", "url",
+    "vb", "vbe", "vbs", "website", "ws", "wsf", "wsh", "xbap", "xll",
+    # macOS
+    "action", "afploc", "app", "applescript", "command", "fileloc", "ftploc", "inetloc", "mobileconfig", "mpkg", "pkg",
+    "prefpane", "saver", "scpt", "scptd", "terminal", "tool", "webloc", "workflow",
+    # Linux and scripts everywhere
+    "appimage", "bash", "bin", "csh", "deb", "desktop", "fish", "flatpakref", "jar", "jnlp", "ksh", "php", "pl", "py",
+    "pyc", "pyw", "pyz", "pyzw", "rb", "rpm", "run", "sh", "snap", "tcsh", "zsh"))
+BUNDLES = frozenset(("action", "app", "mpkg", "pkg", "prefpane", "saver", "scptd", "workflow"))  # macOS: folders that run
 OCR_TIMEOUT = 30  # P18: seconds until text recognition is given up
 OCR_MISSING = ("Text recognition needs pyobjc-framework-Vision: pip install pyobjc-framework-Vision" if MAC else
                "Text recognition needs German or English in Windows: Settings > Time & language > Language & region "
@@ -461,6 +489,93 @@ def fill_placeholders(text, clipboard):
     return text
 
 
+def trim(text):
+    """P19: no blanks at line ends, single blanks inside, no blank lines around; line breaks stay."""
+    return "\n".join(" ".join(line.split()) for line in text.splitlines()).strip("\n")
+
+
+def join_lines(text):
+    """P19: line breaks between two lines of text become a blank; blank lines (paragraphs) stay."""
+    return re.sub(r"(?<=\S)[ \t]*\n[ \t]*(?=\S)", " ", text.replace("\r\n", "\n").strip())
+
+
+JSON_STRING = r'"[^"\\]*(?:\\.[^"\\]*)*"'
+
+
+def minify_json(text):
+    """P19: removes the blanks outside of strings. Not json.dumps: it would change numbers (1.10, 1e5) and drop
+    duplicate keys. Raises ValueError if the text is not valid JSON."""
+    def refuse(name):
+        raise ValueError(f"{name} is not JSON")
+    try:
+        # NaN and Infinity are a Python extension; int() refuses more than 4300 digits
+        json.loads(text, parse_constant=refuse, parse_int=str)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+    return re.sub(rf"({JSON_STRING})|\s+", lambda match: match[1] or "", text)
+
+
+def format_json(text):
+    """P19: one value per line, indented by two blanks; content as in minify_json()."""
+    out, depth = [], 0
+    for token in re.findall(rf'{JSON_STRING}|\[\]|{{}}|[\[\]{{}},:]|[^"\[\]{{}},:]+', minify_json(text)):
+        if token in ("[", "{"):
+            depth += 1
+            token += "\n" + "  " * depth
+        elif token in ("]", "}"):
+            depth -= 1
+            token = "\n" + "  " * depth + token
+        elif token == ",":
+            token += "\n" + "  " * depth
+        elif token == ":":
+            token = ": "
+        out.append(token)
+    return "".join(out)
+
+
+TRANSFORMS = (("UPPERCASE", str.upper), ("lowercase", str.lower), ("Trim whitespace", trim), ("Join lines", join_lines),
+              ("Format JSON", format_json), ("Minify JSON", minify_json))
+
+
+def web_link(text):
+    """P20: the QUrl if the whole text is one http, https or mailto link, else None. Other protocols can start
+    programs (file:, ms-msdt:, ...)."""
+    url = QUrl(text.strip()) if text and len(text.split()) == 1 else QUrl()
+    scheme = url.scheme().lower()
+    return url if (scheme in ("http", "https") and url.host()) or (scheme == "mailto" and url.path()) else None
+
+
+def runs_code(path):
+    """P20: True for programs and scripts, also behind a symbolic link; opening them could execute them."""
+    real = os.path.realpath(path)
+    if os.path.isdir(real):  # only macOS starts folders; elsewhere a folder may well be named example.com
+        return MAC and os.path.splitext(real)[1].lower()[1:] in BUNDLES
+    if MAC:  # a Finder alias is a normal file for Python, but `open` follows it, maybe to an app
+        from Foundation import NSURL, NSURLIsAliasFileKey
+        if NSURL.fileURLWithPath_(real).getResourceValue_forKey_error_(None, NSURLIsAliasFileKey, None)[1]:
+            return True
+    # Windows ignores dots and blanks at the end of a name: "x.exe." is x.exe
+    endings = [os.path.splitext(name.rstrip(". "))[1].lower() for name in (path, real)]
+    if any(ending[1:] in PROGRAMS for ending in endings):
+        return True
+    # Linux and macOS: an executable of no known type (macOS runs it in Terminal), also python3.13. With a known type
+    # the flag means nothing, on USB sticks every file has it.
+    return (not WIN and os.path.isfile(real) and os.access(real, os.X_OK)
+            and (not re.search("[a-z]", endings[1])
+                 or QMimeDatabase().mimeTypeForFile(real, QMimeDatabase.MatchMode.MatchExtension).isDefault()))
+
+
+def show_in_folder(path):
+    """P20: opens the folder of `path` in the file manager, on macOS and Windows with the file selected."""
+    if MAC:
+        subprocess.Popen(["open", "-R", path])
+    elif WIN:  # one string: explorer wants its own quoting; a Windows file name cannot contain quotes
+        explorer = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "explorer.exe")  # never one next to the app
+        subprocess.Popen(f'"{explorer}" /select,"{path}"')
+    else:  # shortcut: does not select the file, call org.freedesktop.FileManager1.ShowItems (D-Bus) if that is missed
+        QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path.rstrip("/"))))
+
+
 class OcrMissing(Exception):
     """P18: the OCR engine or a language pack is not installed."""
 
@@ -652,6 +767,7 @@ class Window(QWidget):
         self.ocr, self.ocr_job = ocr_image, None  # P18: engine (the selftest puts in a stub), running recognition
         self.listener = None  # Linux: the pynput hotkey thread
         self.db_arg = None  # --db of this start, passed on to the autostart entry
+        self.permissions, self.restart = None, False  # O9: the permission window, start again after quitting
         self.setWindowTitle(f"Clipboard {VERSION}")
         self.resize(820, 580)  # about 9 rows (P12)
         self.search = QLineEdit(placeholderText="Search...", objectName="search")  # styled, see STYLE
@@ -699,6 +815,8 @@ class Window(QWidget):
         QShortcut(QKeySequence("F2"), self).activated.connect(lambda: self.start_rename(self.list.currentItem()))
         QShortcut(QKeySequence("Ctrl+N"), self).activated.connect(lambda: self.edit_snippet(None))  # P13
         QShortcut(QKeySequence("Ctrl+E"), self).activated.connect(lambda: self.edit_and_paste(self.list.currentItem()))
+        QShortcut(QKeySequence("Ctrl+O"), self).activated.connect(lambda: self.open_entry(self.list.currentItem()))  # P20
+        QShortcut(QKeySequence("Ctrl+S"), self).activated.connect(lambda: self.save_image(self.list.currentItem()))  # P21
         # P16: next filter; the physical Control key on macOS too (Qt's Meta), Cmd+Tab is the app switcher there
         QShortcut(QKeySequence("Meta+Tab" if MAC else "Ctrl+Tab"), self).activated.connect(
             lambda: self.filter.setCurrentIndex((self.filter.currentIndex() + 1) % self.filter.count()))
@@ -912,6 +1030,14 @@ class Window(QWidget):
         if item is None:
             return
         item_id = item.data(ID)
+        menu, actions = self.entry_menu(item_id)
+        chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+        item = self.find(item_id)  # the old row object may be gone: the list is rebuilt on clipboard changes
+        if chosen in actions and item is not None:
+            actions[chosen](item)
+
+    def entry_menu(self, item_id):
+        """The context menu of an entry and what each action does with its row."""
         menu = QMenu(self)
         native = lambda keys: QKeySequence(keys).toString(QKeySequence.SequenceFormat.NativeText)
         actions = {menu.addAction("Paste"): self.paste,
@@ -922,16 +1048,107 @@ class Window(QWidget):
         edit = menu.addAction(("Recognize text and paste..." if image else "Edit and paste...") + "\t" + native("Ctrl+E"))
         edit.setEnabled(bool(row and (row[0] or row[1])))
         actions[edit] = self.edit_and_paste
+        transformed = menu.addMenu("Paste transformed")  # P19
+        link, paths = self.link_or_files(item_id)
+        transformed.setEnabled(bool(row and row[0]) and not paths)  # FILE:///... is of no use
+        for title, change in TRANSFORMS:
+            actions[transformed.addAction(title)] = lambda it, change=change: self.paste_transformed(it, change)
+        if link or paths:  # P20
+            opens = menu.addAction("Open\t" + native("Ctrl+O"))
+            opens.setEnabled(bool(link) or len(paths) == 1 and self.file_exists(paths[0]) and not runs_code(paths[0]))
+            actions[opens] = self.open_entry
+        if paths:
+            folder = menu.addAction("Show in folder")
+            folder.setEnabled(any(map(self.file_exists, paths)))
+            actions[folder] = lambda it: self.show_files(paths)
+        if row and row[1]:
+            actions[menu.addAction("Save image as...\t" + native("Ctrl+S"))] = self.save_image  # P21
         actions[menu.addAction("Unpin" if self.info[item_id][0] else "Pin")] = self.toggle_pin
         actions[menu.addAction("Rename...\tF2")] = self.start_rename
         if self.info[item_id][2]:
             actions[menu.addAction("Edit snippet...")] = self.edit_snippet
         actions[menu.addAction("New snippet...\t" + native("Ctrl+N"))] = lambda it: self.edit_snippet(None)
         actions[menu.addAction("Delete")] = self.delete
-        chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
-        item = self.find(item_id)  # the old row object may be gone: the list is rebuilt on clipboard changes
-        if chosen in actions and item is not None:
-            actions[chosen](item)
+        return menu, actions
+
+    def paste_transformed(self, item, change):
+        """P19: pastes the text of an entry as plain text after `change`; the entry itself stays unchanged."""
+        text = self.paste_text(item)
+        if text is None:
+            return
+        try:
+            text = change(text)
+        except ValueError:  # the message may quote the content, so it is neither shown nor logged (O4)
+            self.show_hint("This entry is not valid JSON, nothing was pasted.")
+            return
+        self.paste(None, text=text)
+
+    def link_or_files(self, item_id):
+        """P20: (QUrl, []) for a text that is one web or mail link, (None, paths) for a file entry."""
+        md = load(self.db, item_id)
+        paths = local_paths(md.data("text/uri-list"))
+        if paths:
+            return None, paths
+        text = md.text()
+        if self.info.get(item_id, (False, False, False))[2] and fill_placeholders(text, "") != text:
+            return None, []  # a snippet with placeholders: {clipboard} would send the clipboard to a website
+        return web_link(text), []
+
+    def open_entry(self, item):
+        """P20: opens a link, or a single file that is no program, in its default application."""
+        if item is None:
+            return
+        link, paths = self.link_or_files(item.data(ID))
+        if link is None:
+            if len(paths) != 1:
+                self.show_hint("Only a single web or mail link or a single file can be opened.")
+                return
+            if not os.path.exists(paths[0]):
+                self.show_hint("The file no longer exists.")
+                return
+            if runs_code(paths[0]):
+                self.show_hint("Programs and scripts are not opened from here. Right click > Show in folder.")
+                return
+            link = QUrl.fromLocalFile(paths[0])
+        if QDesktopServices.openUrl(link):
+            self.hide()
+        else:
+            log.warning("The system could not open a %s entry", link.scheme())  # O4: never the address
+            self.show_hint("The system could not open this entry.")
+
+    def show_files(self, paths):
+        """P20: the folder of the first file that still exists."""
+        path = next(filter(os.path.exists, paths), None)
+        if path is None:
+            self.show_hint("The files of this entry no longer exist.")
+            return
+        show_in_folder(path)
+        self.hide()
+
+    def save_image(self, item):
+        """P21: saves the image of an entry as a PNG file."""
+        if item is None:
+            return
+        item_id = item.data(ID)
+        png = bytes(load(self.db, item_id).data("image/png"))
+        if not png:
+            self.show_hint("This entry has no image to save.")
+            return
+        ts = self.db.execute("SELECT ts FROM items WHERE id=?", (item_id,)).fetchone()[0]
+        pictures = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
+        dialog = QFileDialog(self, "Save image as", pictures, "PNG image (*.png)")
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)  # asks before it overwrites a file
+        dialog.setDefaultSuffix("png")
+        dialog.selectFile(time.strftime("Clipboard-%Y-%m-%d-%H%M%S.png", time.localtime(ts)))
+        if not dialog.exec():
+            return
+        file = QSaveFile(dialog.selectedFiles()[0])  # replaces an existing file only once all is written
+        if not (file.open(QIODevice.OpenModeFlag.WriteOnly) and file.write(png) == len(png) and file.commit()):
+            log.error("Saving an image failed: %s", file.error())  # O4: errorString() may contain the path
+            self.show_hint(f"The image could not be saved: {file.errorString()}.")
+            return
+        log.info("Image of entry %d saved", item_id)
+        self.show_hint("Image saved.")
 
     def toggle_pin(self, item):
         if item is None:
@@ -1172,9 +1389,44 @@ def hotkey_pynput(win):
     kb = keyboard.Controller()
 
     def send_paste():
+        if not WIN and paste_in_terminal():
+            return
         with kb.pressed(keyboard.Key.ctrl):
             kb.tap("v")
     return send_paste
+
+
+def is_terminal(wm_class):
+    """P7: True if WM_CLASS (instance, class) or None names a terminal of TERMINALS."""
+    return not TERMINALS.isdisjoint(name.lower() for name in wm_class or ())
+
+
+def paste_in_terminal():
+    """P7: sends Ctrl+Shift+V if a Linux terminal (see TERMINALS) is the active window. Returns False if not, or if
+    the window cannot be determined; the caller then sends the normal Ctrl+V."""
+    try:
+        from Xlib import X, XK, display
+        from Xlib.ext import xtest
+        screen = display.Display()
+        try:
+            active = screen.screen().root.get_full_property(screen.intern_atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
+            if not active or not active.value[0]:
+                return False
+            if not is_terminal(screen.create_resource_object("window", active.value[0]).get_wm_class()):
+                return False
+            keys = [screen.keysym_to_keycode(key) for key in (XK.XK_Control_L, XK.XK_Shift_L, XK.XK_v)]
+            if not all(keys):  # no V on this keyboard layout
+                return False
+            for event, codes in ((X.KeyPress, keys), (X.KeyRelease, keys[::-1])):
+                for code in codes:
+                    xtest.fake_input(screen, event, code)
+            screen.sync()
+            return True
+        finally:
+            screen.close()
+    except Exception as e:  # e.g. the window closed meanwhile
+        log.warning("Terminal detection failed: %r", e)
+        return False
 
 
 def hotkey_mac(win):
@@ -1208,10 +1460,7 @@ def hotkey_mac(win):
     tap = Quartz.CGEventTapCreate(Quartz.kCGSessionEventTap, Quartz.kCGHeadInsertEventTap,
                                   Quartz.kCGEventTapOptionDefault, Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown),
                                   on_event, None)
-    if tap is None:
-        # Shows the system prompts and lists the program macOS really checks (usually the terminal app).
-        for request in ("CGRequestListenEventAccess", "CGRequestPostEventAccess"):
-            getattr(Quartz, request, lambda: None)()
+    if tap is None:  # permission_window() asks for the permissions
         raise RuntimeError("no Accessibility permission. Allow it in System Settings > Privacy & Security > "
                            "Accessibility (and Input Monitoring) for the program that runs Python, "
                            "quit that program completely and start again")
@@ -1237,6 +1486,118 @@ def start_hotkey(win):
         log.warning("Global hotkey %s unavailable, open the window from the tray icon: %s", win.hotkey_spec, e)
         return False
     log.info("Global hotkey %s active", win.hotkey_spec)
+    return True
+
+
+PERMISSIONS = (("Accessibility", "Privacy_Accessibility"), ("Input Monitoring", "Privacy_ListenEvent"))  # O9
+
+
+def mac_permissions(request=False):
+    """O9: whether macOS allows (Accessibility, Input Monitoring) for this program. request=True also asks for the
+    missing ones: macOS shows its prompts and adds the program to the lists in System Settings."""
+    import ctypes
+    import objc
+    from Foundation import NSDictionary
+    lib = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+    for name in ("AXIsProcessTrustedWithOptions", "CGPreflightListenEventAccess", "CGRequestListenEventAccess"):
+        getattr(lib, name).restype = ctypes.c_bool
+    lib.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
+    options = NSDictionary.dictionaryWithDictionary_({"AXTrustedCheckOptionPrompt": request})
+    accessibility = lib.AXIsProcessTrustedWithOptions(objc.pyobjc_id(options))
+    listening = lib.CGPreflightListenEventAccess()
+    if request and not listening:
+        lib.CGRequestListenEventAccess()
+    return accessibility, listening
+
+
+def hotkey_alive(win):
+    """O9 macOS: True if the hotkey works. macOS switches the tap off when Accessibility is taken away; this switches
+    it on again."""
+    tap = getattr(win, "key_tap", None)
+    if win.send_paste is None or tap is None:
+        return win.send_paste is not None
+    import Quartz
+    Quartz.CGEventTapEnable(tap[0], True)
+    return bool(Quartz.CGEventTapIsEnabled(tap[0]))
+
+
+def restart_command(db=None):
+    """O9: starts Clipboard again. The app goes through `open`, so macOS checks the permissions of the app and not
+    those of the process that started it."""
+    command = autostart_command(db)
+    bundle, inside, _ = command[0].partition("/Contents/MacOS/")
+    if not (inside and bundle.endswith(".app") and getattr(sys, "frozen", False)):
+        return command
+    return ["open", "-n", bundle] + (["--args"] + command[1:] if command[1:] else [])
+
+
+def permission_window(win, only_missing=False, check=mac_permissions, start=start_hotkey):
+    """O9 macOS: both permissions with their status and a button to their settings page. The status refreshes every 2 s
+    and the hotkey starts once it is allowed. only_missing: opens only if one is missing (at start). Returns True if
+    it is open. Not modal: the picker stays usable."""
+    if only_missing and all(check()):
+        return False
+    if win.permissions is not None:
+        win.permissions.reject()  # stops its timer
+    win.permissions = dialog = QDialog()  # without a parent: the picker may be hidden
+    dialog.setWindowTitle("Clipboard permissions")
+    form = QFormLayout(dialog)
+    who = "Clipboard" if getattr(sys, "frozen", False) else "the program that runs Clipboard (e.g. Terminal)"
+    form.addRow(QLabel(f"macOS must allow both permissions for {who}. Without them the hotkey Cmd+Shift+V does "
+                       "nothing and entries only go to the clipboard.", wordWrap=True))
+    labels = []
+    for title, page in PERMISSIONS:
+        button = QPushButton("Open settings")
+        button.setAccessibleName(f"Open settings for {title}")
+        button.clicked.connect(lambda _, page=page: subprocess.Popen(
+            ["open", f"x-apple.systempreferences:com.apple.preference.security?{page}"]))
+        labels.append(QLabel(objectName=title))
+        form.addRow(labels[-1], button)
+    state = QLabel(wordWrap=True, objectName="state")
+    form.addRow(state)
+    buttons = QDialogButtonBox()
+    restart = buttons.addButton("Restart Clipboard", QDialogButtonBox.ButtonRole.ActionRole)
+    later = buttons.addButton("Later", QDialogButtonBox.ButtonRole.RejectRole)
+    buttons.rejected.connect(dialog.reject)
+    form.addRow(buttons)
+
+    def restart_app():
+        win.restart = True  # main() starts it again after this instance has stopped
+        QApplication.quit()
+    restart.clicked.connect(restart_app)
+    last = []
+
+    def update():
+        allowed = check()
+        if last == [allowed]:
+            return
+        last[:] = [allowed]
+        log.info("Permissions: Accessibility %s, Input Monitoring %s", *("allowed" if a else "missing" for a in allowed))
+        for (title, _), label, ok in zip(PERMISSIONS, labels, allowed):
+            label.setText(f"{'✓' if ok else '✗'} {title}: {'allowed' if ok else 'missing'}")
+        if allowed[0] and win.send_paste is None:  # the hotkey needs Accessibility; a second tap would double it
+            start(win)
+        if all(allowed) and hotkey_alive(win):
+            state.setText("All set: Cmd+Shift+V is active.")
+        elif all(allowed):
+            state.setText("Both are allowed, but the hotkey does not work yet: restart Clipboard.")
+        else:
+            state.setText("Switch Clipboard on in both lists. If it is on there but still missing here, restart "
+                          "Clipboard. If that does not help, e.g. after an update, remove it from the list with the "
+                          "minus button and add it again, or run mac-permissions.sh --fix (see README)."
+                          .replace("Switch Clipboard", f"Switch {who}"))
+        later.setText("Close" if all(allowed) else "Later")
+    timer = QTimer(dialog, interval=2000, timeout=update)
+    dialog.finished.connect(timer.stop)
+    update()
+    timer.start()
+    if not all(last[0]) and MAC:
+        check(request=True)
+    if ns_app():
+        ns_app().activateIgnoringOtherApps_(True)
+    dialog.show()
+    dialog.raise_()
+    dialog.activateWindow()
     return True
 
 
@@ -1494,6 +1855,8 @@ def setup_tray(app, win):
             win.clear_history()
     menu.addAction("Clear history", clear)
     menu.addAction("Settings...", lambda: settings_dialog(win))
+    if MAC:
+        menu.addAction("Permissions...", lambda: permission_window(win))  # O9
     menu.addSeparator()
     menu.addAction("Quit", app.quit)
     tray.setContextMenu(menu)
@@ -2163,6 +2526,156 @@ def selftest(app):
         print("selftest: real OCR ok")
     except OcrMissing:
         print("selftest: real OCR skipped (engine or language pack not installed)")
+    # P7: terminals are recognized by either part of WM_CLASS
+    assert is_terminal(("gnome-terminal-server", "Gnome-terminal")) and is_terminal(("x", "Alacritty"))
+    assert not is_terminal(("xterm", "XTerm")) and not is_terminal(("code", "Code")) and not is_terminal(None)
+
+    # P19: conversions; JSON keeps numbers, key order, duplicate keys and blanks inside strings
+    assert trim("\n  a   b \r\n\n\tc \n\n") == "a b\n\nc"
+    assert join_lines("one\ntwo  \r\n three\n\nnew-\npart\n") == "one two three\n\nnew- part"
+    source = '{ "b" : [1.10, 1e5, {}, [ ]],\n "a": "x , \\" : {y}", "a": null }'
+    small = '{"b":[1.10,1e5,{},[]],"a":"x , \\" : {y}","a":null}'
+    assert minify_json(source) == small and minify_json(format_json(source)) == small
+    assert format_json('{"a":[1,{}],"b":"c:d"}') == '{\n  "a": [\n    1,\n    {}\n  ],\n  "b": "c:d"\n}'
+    assert minify_json("[ " + "1" * 5000 + " ]") == "[" + "1" * 5000 + "]"
+    for bad in ("no json", "[NaN]", "[1,]", "[" * 100000):
+        try:
+            minify_json(bad)
+            raise AssertionError(f"{bad[:9]} is not valid JSON")
+        except ValueError:
+            pass
+    copy(text_md("Mixed Case", **{"text/html": b"<b>Mixed Case</b>"}))
+    newest = lambda: db.execute("SELECT max(id) FROM items").fetchone()[0]  # pinned entries are above it in the list
+    mixed = newest()
+    win.popup()
+    menu, actions = win.entry_menu(mixed)
+    named = lambda menu: {a.text().split("\t")[0]: a for a in menu.actions()}
+    assert "Open" not in named(menu) and "Save image as..." not in named(menu), "only where it applies"
+    upper = named(named(menu)["Paste transformed"].menu())["UPPERCASE"]
+    actions[upper](win.find(mixed))
+    QTest.qWait(PASTE_DELAY_MS + 200)
+    assert pasted[-1] == "MIXED CASE" and not cb.mimeData().hasHtml() and not win.isVisible()
+    assert load(db, mixed).text() == "Mixed Case", "the entry stays unchanged"
+    win.popup()
+    before = list(pasted)
+    win.paste_transformed(win.find(mixed), format_json)
+    QTest.qWait(PASTE_DELAY_MS + 50)
+    assert pasted == before and win.isVisible() and "not valid JSON" in win.hint.text()
+
+    # P20: only web and mail links and single files that are no programs are opened
+    for good in ("https://example.com/a?b=c#d", " HTTP://example.com\n", "mailto:a@example.com"):
+        assert web_link(good), good
+    for bad in ("", None, "https://a.example https://b.example", "see https://example.com", "https://", "mailto:",
+                "file:///etc/passwd", "ms-msdt:/id", "javascript:alert(1)", "example.com", "C:\\x.exe"):
+        assert web_link(bad) is None, bad
+
+    def file_entry(*names):
+        md = QMimeData()
+        md.setUrls([QUrl.fromLocalFile(os.path.join(tmp.name, name)) for name in names])
+        copy(md)
+        return newest()
+    for name in ("note.txt", "tool.SH", "plain"):
+        with open(os.path.join(tmp.name, name), "w") as f:
+            f.write("x")
+    assert runs_code(os.path.join(tmp.name, "tool.SH")) and runs_code("C:/x/setup.exe. ") and runs_code("/x/A.app/")
+    assert not runs_code(os.path.join(tmp.name, "note.txt")) and not runs_code(tmp.name)
+    os.mkdir(os.path.join(tmp.name, "example.com"))
+    os.mkdir(os.path.join(tmp.name, "B.app"))
+    assert not runs_code(os.path.join(tmp.name, "example.com")), "a folder is no program"
+    assert runs_code(os.path.join(tmp.name, "B.app")) == MAC
+    if not WIN:
+        for name, program in (("python3.13", True), ("tool-1.2", True), ("x.unknowntype", True), ("a.pdf", False)):
+            with open(os.path.join(tmp.name, name), "w") as f:
+                f.write("x")
+            os.chmod(os.path.join(tmp.name, name), 0o700)
+            assert runs_code(os.path.join(tmp.name, name)) == program, name
+        assert not runs_code(os.path.join(tmp.name, "plain"))
+        os.chmod(os.path.join(tmp.name, "plain"), 0o700)
+        os.symlink(os.path.join(tmp.name, "tool.SH"), os.path.join(tmp.name, "link.txt"))
+        assert runs_code(os.path.join(tmp.name, "plain")) and runs_code(os.path.join(tmp.name, "link.txt"))
+    global QDesktopServices, show_in_folder
+    opened, real = [], (QDesktopServices, show_in_folder)
+
+    class QDesktopServices:  # PyQt does not call Python functions set with setUrlHandler()
+        openUrl = staticmethod(lambda url: opened.append(url.toString()) or True)
+    show_in_folder = opened.append
+    try:
+        copy(text_md("https://example.com/x"))
+        link_id = newest()
+        win.popup()
+        assert named(win.entry_menu(link_id)[0])["Open"].isEnabled()
+        win.list.setCurrentItem(win.find(link_id))
+        win.activateWindow()
+        assert QTest.qWaitForWindowActive(win, 1000)
+        key(Qt.Key.Key_O, Qt.KeyboardModifier.ControlModifier)
+        assert opened == ["https://example.com/x"] and not win.isVisible(), "Ctrl+O opens the link"
+        note, tool, both = file_entry("note.txt"), file_entry("tool.SH"), file_entry("note.txt", "tool.SH")
+        win.popup()
+        win.open_entry(win.find(note))
+        assert opened[-1].endswith("/note.txt") and len(opened) == 2
+        win.popup()
+        for entry, hint in ((tool, "Programs"), (both, "single"), (mixed, "single")):
+            win.open_entry(win.find(entry))
+            assert len(opened) == 2 and hint in win.hint.text() and win.isVisible(), f"not opened: {hint}"
+        menu, actions = win.entry_menu(tool)
+        assert not named(menu)["Open"].isEnabled() and not named(menu)["Paste transformed"].isEnabled()
+        copy(text_md("https://example.com/?q={clipboard}"))
+        assert win.link_or_files(newest())[0], "no snippet: braces are normal text"
+        win.info[newest()] = (False, False, True)
+        assert win.link_or_files(newest())[0] is None, "the clipboard is never sent to a website"
+        actions[named(menu)["Show in folder"]](win.find(tool))
+        assert opened[-1].endswith("tool.SH") and len(opened) == 3
+    finally:
+        QDesktopServices, show_in_folder = real
+
+    # P21: the image is saved as PNG under the proposed name
+    names = []
+
+    def save_as(path):
+        dialog = app.activeModalWidget()
+        names.append(os.path.basename(dialog.selectedFiles()[0]))
+        dialog.findChild(QLineEdit).setText(path)  # selectFile() keeps the name while the field has the focus
+        dialog.accept()
+    win.popup()
+    assert "Save image as..." in named(win.entry_menu(picture_id)[0])
+    target = os.path.join(tmp.name, "saved.png")
+    QTimer.singleShot(100, lambda: save_as(target))
+    win.save_image(win.find(picture_id))
+    assert QImage(target).width() == 10 and "saved" in win.hint.text() and win.isVisible()
+    assert names[0].startswith("Clipboard-20") and names[0].endswith(".png"), names
+    win.save_image(win.find(mixed))
+    assert "no image" in win.hint.text()
+
+    # O9: the window follows the permissions and starts the hotkey once; on macOS the system functions must answer
+    if MAC:
+        assert [type(value) for value in mac_permissions()] == [bool, bool]
+    state, starts, paste_stub = [False, False], [], win.send_paste
+    check = lambda request=False: tuple(state)
+
+    def start(window):
+        starts.append(True)
+        window.send_paste = paste_stub
+    win.send_paste = None
+    assert permission_window(win, True, check, start) and not starts
+    status = lambda name: win.permissions.findChild(QLabel, name).text()
+    assert "missing" in status("Accessibility") and "both lists" in status("state")
+    state[:] = [True, False]
+    QTest.qWait(2300)
+    assert starts == [True] and "allowed" in status("Accessibility") and "missing" in status("Input Monitoring")
+    state[:] = [True, True]
+    QTest.qWait(2300)
+    assert starts == [True] and "All set" in status("state"), "a second tap would fire the hotkey twice"
+    win.permissions.reject()
+    assert not permission_window(win, True, check, start), "nothing missing: no window at start"
+    assert restart_command("h.db") == autostart_command("h.db"), "from source: the same command"
+    real_executable = sys.executable
+    sys.frozen, sys.executable = True, "/Applications/Clipboard.app/Contents/MacOS/Clipboard"
+    try:
+        assert restart_command() == ["open", "-n", "/Applications/Clipboard.app"]
+        assert restart_command("h.db")[3:] == ["--args", "--db", os.path.abspath("h.db")]
+    finally:
+        del sys.frozen
+        sys.executable = real_executable
     win.hide()
     entries = count()
     win.clear_history()
@@ -2268,7 +2781,7 @@ def main():
     if win.paused:
         log.info("Recording is paused (tray menu: Pause recording)")
     win.db_arg = args.db
-    server = listen(instance, win.show_front)  # noqa: F841 - must live as long as the app
+    server = listen(instance, win.show_front)
     start_hotkey(win)
     if QSystemTrayIcon.isSystemTrayAvailable():
         app.setQuitOnLastWindowClosed(False)  # closing the window keeps recording, quit via tray
@@ -2277,9 +2790,14 @@ def main():
             win.tray_parts[0].showMessage("Clipboard", win.notice, QSystemTrayIcon.MessageIcon.Warning)
     else:
         log.warning("No system tray available: closing the window quits the app")
-    win.show_front()
+    if not (MAC and permission_window(win, only_missing=True)):  # O9: instead of the picker, which would cover it
+        win.show_front()
     code = app.exec()
     log.info("Clipboard stopped")
+    if win.restart:
+        server.close()  # else the new start finds this instance and exits (O3)
+        # own session: launchd ends the process group of a login item together with this process
+        subprocess.Popen(restart_command(args.db), start_new_session=True)
     return code
 
 

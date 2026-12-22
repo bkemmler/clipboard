@@ -1,11 +1,11 @@
 # Clipboard
 
 Clipboard history with a global hotkey for Linux (X11), macOS and Windows 11.
-Version 1.2.0 (encrypted history, snippets with placeholders, filter tabs, edit
-and paste, text recognition in images; see `REQUIREMENTS.md`). Developed and
-tested on Debian 13 (Cinnamon, X11). The macOS and Windows packages are built by
-the release workflow; the Windows version is new in 1.2.0 and not yet tested on
-a real Windows PC.
+Version 1.3.0 (encrypted history, snippets with placeholders, filter tabs, edit
+and paste, paste transformed, text recognition in images; see
+`REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The macOS
+and Windows packages are built by the release workflow; the Windows version is
+not yet tested on a real Windows PC.
 
 ## Purpose
 
@@ -28,7 +28,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_1.2.0_all.deb
+sudo apt install ./clipboard_1.3.0_all.deb
 ```
 
 apt also installs the recommended `tesseract-ocr` with German and English data
@@ -46,9 +46,13 @@ history and settings stay in your home folder).
    `xattr -dr com.apple.quarantine /Applications/Clipboard.app` in Terminal,
    or start it, then click **Open Anyway** in System Settings > Privacy &
    Security.
-3. Allow **Accessibility** and **Input Monitoring** for **Clipboard** in System
-   Settings > Privacy & Security, then quit Clipboard from the tray and start
-   it again.
+3. Clipboard needs **Accessibility** and **Input Monitoring** (System Settings >
+   Privacy & Security). If one is missing at start, the window **Clipboard
+   permissions** opens: click **Open settings** next to it and switch Clipboard
+   on. The window checks every 2 seconds and turns the hotkey on. If a
+   permission is on but still shown as missing, click **Restart Clipboard**.
+   **Later** closes the window until the next start; **Permissions...** in the
+   tray menu opens it at any time.
 4. After each update macOS treats the app as new: remove Clipboard from both
    lists with the minus button and allow it again (if that is not enough, see
    the next section). At the first start after an
@@ -179,8 +183,9 @@ open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEven
   Privacy & Security for the program that starts Python (Terminal, iTerm, ...),
   then restart the app. Without it the hotkey does nothing and Enter only puts
   the entry on the clipboard; the window shows a hint and the log says so. On a
-  start without permission the app asks macOS, which shows its prompts and adds
-  the right program to both lists; switch it on there, quit that program
+  start without permission the permission window opens and the app asks macOS,
+  which shows its prompts and adds the right program to both lists; switch it
+  on there. If the window still shows it as missing, quit that program
   completely (Cmd+Q) and start again.
 
 ## Usage
@@ -232,15 +237,20 @@ on All.
 | Ctrl+P (Cmd+P on macOS)               | Pins or unpins the entry.                                  |
 | Ctrl+N (Cmd+N on macOS)               | New snippet (see Snippets).                                |
 | Ctrl+E (Cmd+E on macOS)               | Edit and paste: opens the text in a dialog; **Paste** or Ctrl+Enter pastes the edited text as plain text, Esc cancels. The entry itself stays unchanged. On an image entry: recognizes its text first (see Text recognition). |
+| Ctrl+O (Cmd+O on macOS)               | Opens a link or a single file (see Open links and files).  |
+| Ctrl+S (Cmd+S on macOS)               | Saves the image of the entry as a PNG file (see Save an image). |
 | Ctrl+Tab (also Ctrl on macOS)         | Next filter tab.                                           |
 | F2                                    | Renames the entry in its line: Enter saves, Esc cancels. Up to 100 characters, one line. An empty name shows the start of the content again. |
 | Delete                                | Deletes the entry. In the search field only when the cursor is at the end of the text. |
-| Right click                           | Menu: Paste, Paste as plain text, Edit and paste (Recognize text and paste on images), Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete. |
+| Right click                           | Menu: Paste, Paste as plain text, Edit and paste (Recognize text and paste on images), Paste transformed, Open (links and files), Show in folder (files), Save image as (images), Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete. |
 | Esc                                   | Empties the search if it has text, otherwise hides the picker. |
 | Click outside                         | Hides the picker. A click on its title bar (to move it) does not. |
 
-Pasting sends Ctrl+V (Linux, Windows) or Cmd+V (macOS). Linux terminals need
-Ctrl+Shift+V: there the entry is on the clipboard and you press that yourself.
+Pasting sends Ctrl+V (Linux, Windows) or Cmd+V (macOS). On Linux, known terminals
+(GNOME Terminal, Konsole, Xfce Terminal, kitty, Alacritty and others, list
+`TERMINALS` in the script) get Ctrl+Shift+V. Terminals inside other programs
+(e.g. VS Code) and xterm are not recognized: there the entry is on the
+clipboard and you paste it yourself.
 A file entry whose files no longer exist is shown struck through and cannot be
 pasted.
 
@@ -248,6 +258,46 @@ A name only changes how the entry is shown; pasting always uses the copied
 content. Leaving the name field (arrow keys, Tab, a click elsewhere) also saves
 the name; only Esc discards it. Copying the same content again keeps the name. A name does not protect
 the entry from being removed when the history is full; pin it for that.
+
+### Paste transformed
+
+Right-click a text entry > **Paste transformed** pastes its text converted, as
+plain text. The entry stays unchanged; the result becomes a new entry, like any
+copy.
+
+| Conversion         | Result                                                            |
+|--------------------|-------------------------------------------------------------------|
+| UPPERCASE, lowercase | The text in capital or small letters.                           |
+| Trim whitespace    | No blanks at both ends of each line, single blanks inside, no blank lines at start and end. Line breaks stay. |
+| Join lines         | Line breaks become blanks, e.g. for text from a PDF. Blank lines between paragraphs stay, hyphenated words are not joined. |
+| Format JSON        | One value per line, indented by two blanks.                       |
+| Minify JSON        | One line without blanks.                                          |
+
+Both JSON conversions keep numbers, key order and duplicate keys exactly as they
+are. If the text is not valid JSON, a hint is shown and nothing is pasted.
+Formatting very large JSON takes a few seconds (about 5 s for 20 MB), during
+which the window does not respond. Not available for file entries.
+
+### Open links and files
+
+**Open** (Ctrl+O / Cmd+O or right click) opens the entry in the default
+application:
+
+- a text that consists of one `http`, `https` or `mailto` link. Other link types
+  are not opened, because they can start programs. Snippets with placeholders
+  are not opened either: `{clipboard}` would send the clipboard to the website.
+- an entry with a single file or folder that still exists. Programs and scripts
+  (`.exe`, `.sh`, `.app`, `.desktop` and others, list `PROGRAMS` in the script,
+  executable files of unknown type, and Finder aliases on macOS) are not opened.
+**Show in folder** (right click, file entries only) opens the folder of the
+file, also for programs; on macOS and Windows the file is selected.
+
+### Save an image
+
+**Save image as...** (Ctrl+S / Cmd+S or right click) saves the image of an entry
+as PNG. The dialog starts in your Pictures folder with a name from the time of
+capture, e.g. `Clipboard-2026-12-22-140500.png`. The history is encrypted, the
+saved file is not.
 
 ### Text recognition
 
@@ -327,7 +377,8 @@ stores it, Esc cancels. An empty text is refused with a message.
 | New snippet...   | Opens the snippet dialog (see Snippets).                                 |
 | Pause recording  | Stops recording until switched off again, also across restarts. The tray icon shows a pause symbol. |
 | Clear history    | After one confirmation, removes all entries except the pinned ones.      |
-| Settings...      | Opens the settings dialog (see below).                                   |
+| Settings...      | Opens the settings dialog (see above).                                   |
+| Permissions...   | macOS only: shows whether both permissions are allowed, with buttons to the settings pages. |
 | Quit             | Stops the app.                                                           |
 
 ## Parameters
@@ -473,8 +524,8 @@ the self-test; if that fails, the real recognition test is skipped. The tag must
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v1.2.0
-git push origin v1.2.0
+git tag v1.3.0
+git push origin v1.3.0
 ```
 
 Watch the run under **Actions** on GitHub. The scripts also work locally and
