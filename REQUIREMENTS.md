@@ -161,7 +161,8 @@ copied again, and the marker check on the file) and the input dialog. Not
 covered: the real mouse and keyboard on any platform, dragging, and pasting a
 joined file list into a file manager.
 Note P25: the self-test covers the round trip with special names and texts, the
-import rules, skipped files, the menu, both settings buttons with Qt's own file
+import rules, skipped files, files that cannot be written (the others are still
+exported), database errors, the menu, both settings buttons with Qt's own file
 dialogs, and the log. Not covered: the native file dialogs of the desktops and
 moving files between two platforms.
 Note Windows (all rows): the code paths for hotkey, paste, focus, autostart and

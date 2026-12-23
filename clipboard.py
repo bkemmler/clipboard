@@ -107,6 +107,7 @@ Requires: Python 3.9+, PyQt6, cryptography, keyring, pynput (Linux, Windows) or 
 (Windows text recognition). See README.md.
 """
 import argparse
+import contextlib
 import hashlib
 import hmac
 import json
@@ -525,27 +526,38 @@ def file_stem(name):
 
 def export_snippets(db, parent, ids=None):
     """P25: writes the snippets (of `ids`, else all) as text files into a new folder in `parent`. Returns the folder,
-    the number of files and the number of snippets that could not be decrypted. Raises OSError."""
+    the number of files and the snippets that are missing as (name, reason). Raises OSError or sqlite3.Error, then
+    nothing was written."""
+    rows = db.execute("SELECT id, dect(name), dect(text) FROM items WHERE snippet=1 ORDER BY id").fetchall()
     folder = os.path.join(parent, time.strftime("Clipboard-Snippets-%Y-%m-%d-%H%M%S"))
-    os.mkdir(folder)
-    used, unreadable = set(), 0
+    os.mkdir(folder, 0o700)  # the files are not encrypted: only for the user, also in a shared folder
+    used, written, skipped = set(), 0, []
     # Windows and macOS do not tell upper from lower case, macOS not even one-character from two-character accents
     same_file = lambda stem: unicodedata.normalize("NFD", stem).casefold()
-    for item_id, name, text in db.execute("SELECT id, dect(name), dect(text) FROM items WHERE snippet=1 ORDER BY id"):
+    for item_id, name, text in rows:
         if ids is not None and item_id not in ids:
             continue
         if text is None:
-            unreadable += 1
+            skipped.append((name or "(no name)", "It could not be decrypted."))
             continue
-        stem = unique = file_stem(name or " ".join(text.split())[:50].rstrip())
+        name = name or " ".join(text.split())[:50].rstrip()
+        stem = unique = file_stem(name)
         number = 1
         while same_file(unique) in used:
             number += 1
             unique = f"{stem} ({number})"
         used.add(same_file(unique))
-        with open(os.path.join(folder, unique + ".txt"), "xb") as f:
-            f.write(text.encode())
-    return folder, len(used), unreadable
+        path = os.path.join(folder, unique + ".txt")
+        try:
+            with open(path, "xb") as f:
+                f.write(text.encode())
+            written += 1
+        except OSError as e:  # e.g. path too long on Windows: the others are still written
+            skipped.append((name, f"The file cannot be written: {e.strerror}."))
+            if not isinstance(e, FileExistsError):  # half a text must not look like a copy
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+    return folder, written, skipped
 
 
 def import_snippets(db, paths, max_bytes=MAX_ENTRY_BYTES):
@@ -567,6 +579,7 @@ def import_snippets(db, paths, max_bytes=MAX_ENTRY_BYTES):
                 known += 1
                 continue
             name = re.sub(r"%([0-7][0-9A-F])", lambda m: chr(int(m[1], 16)), re.sub(r"(?i)\.txt$", "", base))
+            name = unicodedata.normalize("NFC", name)  # macOS may split accents, the search would not find them
             save_snippet(db, text, "" if row and row[1] else name, max_bytes=max_bytes)
             added += 1
         except UnicodeDecodeError:
@@ -1366,14 +1379,16 @@ class Window(QWidget):
         if not target:
             return
         try:
-            folder, written, unreadable = export_snippets(self.db, target, ids)
-        except OSError as e:
-            log.error("Exporting snippets failed: %s", e.strerror)  # O4: str(e) contains the path
-            show_message(parent, f"The export failed and is not complete: {e.strerror}.", QMessageBox.Icon.Warning)
+            folder, written, skipped = export_snippets(self.db, target, ids)
+        except (OSError, sqlite3.Error) as e:
+            reason = e.strerror if isinstance(e, OSError) else e  # O4: str() of an OSError contains the path
+            log.error("Exporting snippets failed: %s", reason)
+            show_message(parent, f"The export failed, nothing was written: {reason}.", icon=QMessageBox.Icon.Warning)
             return
-        log.info("Snippets exported: %d, unreadable: %d", written, unreadable)
+        log.info("Snippets exported: %d, failed: %d", written, len(skipped))  # O4: no names
         show_message(parent, f"{written} exported to\n{QDir.toNativeSeparators(folder)}\n\nThe files are not encrypted."
-                     + (f"\n{unreadable} could not be decrypted and are missing." if unreadable else ""))
+                     + (f"\n{len(skipped)} could not be exported and are missing:" if skipped else ""), skipped,
+                     QMessageBox.Icon.Warning if skipped else QMessageBox.Icon.Information)
 
     def import_dialog(self, parent):
         """P25: asks for text files and adds them as snippets."""
@@ -1386,12 +1401,7 @@ class Window(QWidget):
         added, known, skipped = import_snippets(self.db, paths, self.max_bytes)
         log.info("Snippets imported: %d, already there: %d, skipped: %d", added, known, len(skipped))  # O4: no names
         self.refresh()
-        lines = [f"{name}: {reason}" for name, reason in skipped]
-        details = "\n".join(lines) if len(lines) > 10 else ""  # scrolls, a long message would not fit the screen
-        if details:
-            lines[10:] = [f"... and {len(lines) - 10} more"]
-        show_message(parent, "\n".join([f"{added} imported, {known} already there, {len(skipped)} skipped.", "", *lines]).strip(),
-                     details=details)
+        show_message(parent, f"{added} imported, {known} already there, {len(skipped)} skipped.", skipped)
 
     def edit_snippet(self, item):
         """P13: dialog for a new snippet (item None) or for editing the snippet `item`."""
@@ -2145,9 +2155,14 @@ def set_autostart(on, path=None, db=None):
     log.info("Autostart on: %s", path)
 
 
-def show_message(parent, text, icon=QMessageBox.Icon.Information, details=""):
-    """A message with file names or paths in it, which must not be read as HTML; `details` go behind a button."""
-    box = QMessageBox(icon, "Clipboard", text, parent=parent)
+def show_message(parent, text, skipped=(), icon=QMessageBox.Icon.Information):
+    """P25: a message with file names or paths in it, which must not be read as HTML, and the `skipped` ones as
+    (name, reason) below it."""
+    lines = [f"{name}: {reason}" for name, reason in skipped]
+    details = "\n".join(lines) if len(lines) > 10 else ""  # scrolls, a long message would not fit the screen
+    if details:
+        lines[10:] = [f"... and {len(lines) - 10} more"]
+    box = QMessageBox(icon, "Clipboard", "\n".join([text, "", *lines]).strip(), parent=parent)
     box.setTextFormat(Qt.TextFormat.PlainText)
     box.setDetailedText(details)
     box.exec()
@@ -2182,7 +2197,7 @@ def snippet_dialog(win, item_id=None):
             untouched = item_id is not None and text.toPlainText() == shown  # not isModified(): undo counts too
             saved.append(save_snippet(win.db, None if untouched else text.toPlainText(), name.text(), item_id,
                                       win.max_bytes))
-        except ValueError as e:
+        except (ValueError, sqlite3.Error) as e:  # e.g. disk full: the typed text must not get lost
             error.setText(str(e))
             error.show()
             return
@@ -3473,9 +3488,10 @@ def selftest(app):
     made = [save_snippet(db, text, name) for name, text in samples]
     outbox = os.path.join(tmp.name, "outbox")
     os.mkdir(outbox)
-    folder, written, unreadable = export_snippets(db, outbox, made)
+    folder, written, skipped = export_snippets(db, outbox, made)
     files = sorted(os.listdir(folder))
-    assert (written, unreadable) == (len(samples), 0) and files == sorted([
+    assert WIN or os.stat(folder).st_mode & 0o077 == 0, "only the user may read the folder"
+    assert (written, skipped) == (len(samples), []) and files == sorted([
         "Reply%3A a%2Fb%3F.txt", "100% %2541 sure.txt", "%2Ehidden.txt", "%63on.txt", "same.txt", "Same (2).txt",
         "same (2) (2).txt", "No name%3A more.txt", "\u20ac" * 80 + ".txt"]), files
     with open(os.path.join(folder, files[files.index("Reply%3A a%2Fb%3F.txt")]), "rb") as f:
@@ -3525,6 +3541,27 @@ def selftest(app):
             pass
     finally:
         time.strftime = real_strftime
+
+    real_open = open
+
+    def picky_open(path, mode):  # fails after the file was created, like a full disk
+        file = real_open(path, mode)
+        if os.path.basename(path) == "Caf\u00e9.txt":
+            file.close()
+            raise OSError(28, "No space left on device", path)
+        return file
+    single = os.path.join(tmp.name, "single")
+    os.mkdir(single)
+    globals()["open"] = picky_open  # hides the built-in one
+    try:
+        folder, written, skipped = export_snippets(accents, single)
+    finally:
+        del globals()["open"]
+    assert (written, skipped) == (1, [("Caf\u00e9", "The file cannot be written: No space left on device.")])
+    assert os.listdir(folder) == ["Cafe\u0301 (2).txt"], "one failure stops nothing and leaves no half file"
+    split = text_file("Gru\u0308n.txt", b"split accent")
+    assert import_snippets(accents, [split]) == (1, 0, [])
+    assert accents.execute("SELECT count(*) FROM items WHERE dect(name)='Gr\u00fcn'").fetchone()[0] == 1
     accents.execute("CREATE TRIGGER no_space BEFORE INSERT ON items BEGIN SELECT raise(ABORT, 'disk full'); END")
     assert import_snippets(accents, inbox[:2]) == (0, 0, [("n1.txt", "disk full"), ("n2.TXT", "disk full")])
     accents.close()
@@ -3589,17 +3626,37 @@ def selftest(app):
         win.unlock, win.locked, win.notice = real_unlock, False, None
         real_export = export_snippets
 
-        def no_space(*_):
-            raise OSError(28, "No space left on device", os.path.join(tmp.name, "all"))
-        globals()["export_snippets"] = no_space
+        def failing(result):
+            if isinstance(result, Exception):
+                raise result
+            return result
         try:
-            QTimer.singleShot(100, lambda: in_file_dialog(os.path.join(tmp.name, "all")))
-            win.export_dialog(win)
+            for result, message in (
+                    (OSError(28, "No space left", os.path.join(tmp.name, "all")), "nothing was written: No space left."),
+                    (sqlite3.DatabaseError("malformed"), "nothing was written: malformed."),
+                    (("folder", 1, [("A", "why")]), "1 could not be exported and are missing:\n\nA: why")):
+                globals()["export_snippets"] = lambda *_, result=result: failing(result)
+                QTimer.singleShot(100, lambda: in_file_dialog(os.path.join(tmp.name, "all")))
+                win.export_dialog(win)
+                assert said[-1].endswith(message), said[-1]
         finally:
             globals()["export_snippets"] = real_export
-        assert "not complete: No space left" in said[-1] and records[-1].endswith("failed: No space left on device")
+
+        def save_on_full_disk():  # the dialog must stay open and say why
+            dialog = app.activeModalWidget()
+            dialog.findChild(QPlainTextEdit).setPlainText("never stored")
+            dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+            said.append(dialog.findChild(QLabel, "error").text() if dialog.isVisible() else "closed")
+            dialog.reject()
+        db.execute("CREATE TEMP TRIGGER no_space BEFORE INSERT ON main.items BEGIN SELECT raise(ABORT, 'disk full'); END")
+        try:
+            QTimer.singleShot(100, save_on_full_disk)
+            win.edit_snippet(None)
+        finally:
+            db.execute("DROP TRIGGER no_space")
+        assert said[-1] == "disk full", said[-1]
         ours = [line for line in records if line.startswith("Snippets ")]
-        assert len(ours) == 3 and not any("Letter" in line or tmp.name in line for line in records), records
+        assert len(ours) == 4 and not any("Letter" in line or tmp.name in line for line in records), records
     finally:
         log.removeHandler(handler)
         log.setLevel(level)
