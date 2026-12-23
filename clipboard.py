@@ -372,6 +372,9 @@ def local_paths(uri_list):
     return [QDir.toNativeSeparators(path) for path in (QUrl(u).toLocalFile() for u in uris if not u.startswith("#")) if path]
 
 
+NEWEST = "max(?, coalesce((SELECT max(ts) FROM items), 0) + 1e-6)"  # SQL: strictly newest, even on clock ties
+
+
 def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY_BYTES, skip_secrets=True):
     """Store one clipboard content. Returns a "seen" token (hash + format names) for `last`, or None.
 
@@ -422,7 +425,6 @@ def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY
     if seen == last or not store:
         return seen
 
-    newest = "max(?, coalesce((SELECT max(ts) FROM items), 0) + 1e-6)"  # strictly newest, even on clock ties
     row = db.execute("SELECT id FROM items WHERE hash=mac(?)", (digest,)).fetchone()  # S6: only the keyed hash
     if row:
         # Re-copy moves the entry up and keeps its stored formats (a plain-text paste must not strip them);
@@ -431,7 +433,7 @@ def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY
         stored = dict(db.execute("SELECT mime, length(data) FROM formats WHERE item_id=?", row))
         extra = [(row[0], n, d) for n, d in formats.items() if n not in stored]
         with db:
-            db.execute(f"UPDATE items SET ts={newest} WHERE id=?", (time.time(), row[0]))
+            db.execute(f"UPDATE items SET ts={NEWEST} WHERE id=?", (time.time(), row[0]))
             if sum(stored.values()) + sum(len(d) for _, _, d in extra) <= max_bytes:
                 db.executemany("INSERT INTO formats VALUES(?,?,enc(?))", extra)
         return seen
@@ -448,7 +450,7 @@ def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY
     label = label or ", ".join(sorted(formats))
 
     with db:
-        cur = db.execute(f"INSERT INTO items(ts, hash, text, thumb, label) VALUES({newest},mac(?),enc(?),enc(?),enc(?))",
+        cur = db.execute(f"INSERT INTO items(ts, hash, text, thumb, label) VALUES({NEWEST},mac(?),enc(?),enc(?),enc(?))",
                          (time.time(), digest, text, thumb, label))
         db.executemany("INSERT INTO formats VALUES(?,?,enc(?))",
                        [(cur.lastrowid, n, d) for n, d in formats.items()])
@@ -473,12 +475,18 @@ def load(db, item_id):
     return md
 
 
+def clean_name(name):
+    """P11, P13: a name as it is stored: one line, trimmed, at most MAX_NAME characters, None if empty. NFC because
+    macOS may split accents, the search would not find them."""
+    return " ".join(unicodedata.normalize("NFC", name).split())[:MAX_NAME] or None
+
+
 def save_snippet(db, text, name, item_id=None, max_bytes=MAX_ENTRY_BYTES):
     """P13: stores a typed plain-text snippet as a pinned entry and returns its id. item_id=None creates one (an
     entry with the same text becomes the snippet); otherwise that snippet gets the new text. Either way the snippet
     is plain text only: other formats (HTML, file list) and the thumbnail go. text=None with an item_id changes only
     the name. Raises ValueError with a message for the dialog."""
-    name = " ".join(name.split())[:MAX_NAME] or None
+    name = clean_name(name)
     if text is None:  # the dialog left the text untouched: keep it byte-exact, a re-read text may differ (nbsp, \r)
         with db:
             if not db.execute("UPDATE items SET name=enc(?) WHERE id=?", (name, item_id)).rowcount:
@@ -490,22 +498,20 @@ def save_snippet(db, text, name, item_id=None, max_bytes=MAX_ENTRY_BYTES):
     md.setText(text)
     digest = save(db, md, store=False).partition("|")[0]  # the same hash as a copy of this text
     row = db.execute("SELECT id FROM items WHERE hash=mac(?)", (digest,)).fetchone()
-    if item_id is None:
-        if row is None:
-            # One more than the history holds: the snippet does not count, but is only marked as one below
-            save(db, md, max_items=MAX_ITEMS + 1, max_bytes=max_bytes)
-            row = db.execute("SELECT id FROM items WHERE hash=mac(?)", (digest,)).fetchone()
-            if row is None:
-                raise ValueError(f"The text is larger than the size limit of {max_bytes // (1024 * 1024)} MB.")
-        with db:  # an empty name keeps the name the existing entry may have
-            db.execute("UPDATE items SET pinned=1, snippet=1, name=coalesce(enc(?), name), thumb=NULL WHERE id=?",
-                       (name, row[0]))
-            db.execute("DELETE FROM formats WHERE item_id=?", (row[0],))  # e.g. a file list would paste files
-        return row[0]
-    if row is not None and row[0] != item_id:
+    if item_id is not None and row is not None and row[0] != item_id:
         raise ValueError("This text already exists as another entry.")
-    if len(text.encode("utf-8", "surrogatepass")) > max_bytes:
+    if (item_id is not None or row is None) and len(text.encode("utf-8", "surrogatepass")) > max_bytes:
         raise ValueError(f"The text is larger than the size limit of {max_bytes // (1024 * 1024)} MB.")
+    if item_id is None:
+        with db:  # all or nothing: an error must not leave a plain entry behind
+            new_id = row[0] if row else db.execute(
+                f"INSERT INTO items(ts, hash, text, label) VALUES({NEWEST},mac(?),enc(?),enc(?))",
+                (time.time(), digest, md.text(), " ".join(text.split())[:200])).lastrowid
+            # an empty name keeps the name the existing entry may have
+            db.execute("UPDATE items SET pinned=1, snippet=1, name=coalesce(enc(?), name), thumb=NULL WHERE id=?",
+                       (name, new_id))
+            db.execute("DELETE FROM formats WHERE item_id=?", (new_id,))  # e.g. a file list would paste files
+        return new_id
     with db:
         if not db.execute("UPDATE items SET hash=mac(?), text=enc(?), label=enc(?), name=enc(?), thumb=NULL "
                           "WHERE id=?", (digest, text, " ".join(text.split())[:200], name, item_id)).rowcount:
@@ -530,7 +536,7 @@ def export_snippets(db, parent, ids=None):
     nothing was written."""
     rows = db.execute("SELECT id, dect(name), dect(text) FROM items WHERE snippet=1 ORDER BY id").fetchall()
     folder = os.path.join(parent, time.strftime("Clipboard-Snippets-%Y-%m-%d-%H%M%S"))
-    os.mkdir(folder, 0o700)  # the files are not encrypted: only for the user, also in a shared folder
+    os.mkdir(folder)  # usual permissions: 0o700 would lock out the other computer on an NTFS or ext4 stick
     used, written, skipped = set(), 0, []
     # Windows and macOS do not tell upper from lower case, macOS not even one-character from two-character accents
     same_file = lambda stem: unicodedata.normalize("NFD", stem).casefold()
@@ -546,17 +552,26 @@ def export_snippets(db, parent, ids=None):
         while same_file(unique) in used:
             number += 1
             unique = f"{stem} ({number})"
-        used.add(same_file(unique))
-        path = os.path.join(folder, unique + ".txt")
+        path, exists = os.path.join(folder, unique + ".txt"), False
         try:
             with open(path, "xb") as f:
+                exists = True
                 f.write(text.encode())
             written += 1
         except OSError as e:  # e.g. path too long on Windows: the others are still written
-            skipped.append((name, f"The file cannot be written: {e.strerror}."))
-            if not isinstance(e, FileExistsError):  # half a text must not look like a copy
-                with contextlib.suppress(OSError):
+            reason = f"The file cannot be written: {e.strerror}."
+            if exists:  # half a text must not look like a copy
+                try:
                     os.remove(path)
+                    exists = False
+                except OSError:  # e.g. the stick was pulled out
+                    reason += " An incomplete file may be left in the folder."
+            skipped.append((name, reason))
+        if exists:
+            used.add(same_file(unique))
+    if not written:
+        with contextlib.suppress(OSError):  # not empty: an incomplete file, see above
+            os.rmdir(folder)
     return folder, written, skipped
 
 
@@ -579,7 +594,6 @@ def import_snippets(db, paths, max_bytes=MAX_ENTRY_BYTES):
                 known += 1
                 continue
             name = re.sub(r"%([0-7][0-9A-F])", lambda m: chr(int(m[1], 16)), re.sub(r"(?i)\.txt$", "", base))
-            name = unicodedata.normalize("NFC", name)  # macOS may split accents, the search would not find them
             save_snippet(db, text, "" if row and row[1] else name, max_bytes=max_bytes)
             added += 1
         except UnicodeDecodeError:
@@ -869,6 +883,17 @@ class Row(QStyledItemDelegate):
     def setModelData(self, editor, model, index):
         if editor.text() != editor.property("start"):  # Enter on the untouched title stores no name
             self.win.rename(index.data(ID), editor.text())  # stored in the database, not in the row text
+
+
+def shows_db_error(method):
+    """For methods of Window that change entries: a database error (e.g. disk full) shows in the hint line."""
+    def wrapper(self, *args):
+        try:
+            return method(self, *args)
+        except sqlite3.Error as e:
+            log.error("Changing entries failed (%s): %s", method.__name__, e)
+            self.show_hint(f"This could not be saved: {e}.")
+    return wrapper
 
 
 class Window(QWidget):
@@ -1350,6 +1375,7 @@ class Window(QWidget):
         log.info("Image of entry %d saved", item_id)
         self.show_hint("Image saved.")
 
+    @shows_db_error
     def toggle_pin(self, item):
         if item is None:
             return
@@ -1371,21 +1397,25 @@ class Window(QWidget):
         """P25: asks for a folder and exports the snippets (of `ids`, else all) into a new folder in it."""
         if self.still_locked(parent):
             return
-        if not self.db.execute("SELECT count(*) FROM items WHERE snippet=1").fetchone()[0]:
-            show_message(parent, "There are no snippets to export.")
-            return
-        documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
-        target = QFileDialog.getExistingDirectory(parent, "Export snippets to a folder (not encrypted)", documents)
-        if not target:
-            return
         try:
+            if not self.db.execute("SELECT count(*) FROM items WHERE snippet=1").fetchone()[0]:
+                show_message(parent, "There are no snippets to export.")
+                return
+            documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+            target = QFileDialog.getExistingDirectory(parent, "Export snippets to a folder (not encrypted)", documents)
+            if not target:
+                return
             folder, written, skipped = export_snippets(self.db, target, ids)
         except (OSError, sqlite3.Error) as e:
             reason = e.strerror if isinstance(e, OSError) else e  # O4: str() of an OSError contains the path
             log.error("Exporting snippets failed: %s", reason)
             show_message(parent, f"The export failed, nothing was written: {reason}.", icon=QMessageBox.Icon.Warning)
             return
-        log.info("Snippets exported: %d, failed: %d", written, len(skipped))  # O4: no names
+        reasons = sorted({reason for _, reason in skipped})
+        log.info("Snippets exported: %d, failed: %d %s", written, len(skipped), reasons or "")  # O4: no names
+        if not written:
+            show_message(parent, "The export failed, no snippet was exported.", skipped, QMessageBox.Icon.Warning)
+            return
         show_message(parent, f"{written} exported to\n{QDir.toNativeSeparators(folder)}\n\nThe files are not encrypted."
                      + (f"\n{len(skipped)} could not be exported and are missing:" if skipped else ""), skipped,
                      QMessageBox.Icon.Warning if skipped else QMessageBox.Icon.Information)
@@ -1399,7 +1429,8 @@ class Window(QWidget):
         if not paths:
             return
         added, known, skipped = import_snippets(self.db, paths, self.max_bytes)
-        log.info("Snippets imported: %d, already there: %d, skipped: %d", added, known, len(skipped))  # O4: no names
+        log.info("Snippets imported: %d, already there: %d, skipped: %d %s", added, known, len(skipped),
+                 sorted({reason for _, reason in skipped}) or "")  # O4: no names
         self.refresh()
         show_message(parent, f"{added} imported, {known} already there, {len(skipped)} skipped.", skipped)
 
@@ -1491,12 +1522,13 @@ class Window(QWidget):
         """True while the name editor is open (its Enter reaches the list before the editor closes)."""
         return self.list.state() == QAbstractItemView.State.EditingState
 
+    @shows_db_error
     def rename(self, item_id, text):
-        """Stores a name (one line, trimmed, at most MAX_NAME characters); an empty name shows the preview again."""
+        """Stores a name (see clean_name()); an empty name shows the preview again."""
         row = self.db.execute("SELECT dect(name) FROM items WHERE id=?", (item_id,)).fetchone()
         if row is None:  # deleted meanwhile
             return
-        name = " ".join(text.split())[:MAX_NAME] or None
+        name = clean_name(text)
         if name == row[0]:
             return
         with self.db:
@@ -1505,6 +1537,7 @@ class Window(QWidget):
         if not self.renaming():  # called directly, not from the editor (which refreshes in end_rename)
             self.refresh(select=[item_id])
 
+    @shows_db_error
     def delete(self, item):
         """P6: removes the entry, P22: or all selected ones. P23: their rows stay in memory for undo_delete()."""
         if item is None:
@@ -1524,12 +1557,13 @@ class Window(QWidget):
             self.show_hint(f"Entry deleted, {undo} restores it." if len(items) == 1 else
                            f"{len(items)} entries deleted, {undo} restores them.")
 
+    @shows_db_error
     def undo_delete(self):
         """P23: brings back what the last delete() removed, with name, pin and place. An entry that was copied again
         meanwhile stays where it is and gets back the name, the pin and the formats it lacks."""
         if not self.deleted:
             return
-        items, formats = self.deleted.pop()
+        items, formats = self.deleted[-1]
         ids = {}  # old id -> id now
         with self.db:
             for item in items:
@@ -1548,6 +1582,7 @@ class Window(QWidget):
                 self.db.execute("INSERT INTO formats SELECT ?1, ?2, ?3 WHERE NOT EXISTS "
                                 "(SELECT 1 FROM formats WHERE item_id=?1 AND mime=?2) AND NOT EXISTS "
                                 "(SELECT 1 FROM items WHERE id=?1 AND snippet=1)", (ids[old_id], mime, data))
+        self.deleted.pop()  # only now: after an error the next try still has them
         self.refresh(select=list(ids.values()))
         self.show_hint("Entry restored." if len(items) == 1 else f"{len(items)} entries restored.")
 
@@ -2198,6 +2233,8 @@ def snippet_dialog(win, item_id=None):
             saved.append(save_snippet(win.db, None if untouched else text.toPlainText(), name.text(), item_id,
                                       win.max_bytes))
         except (ValueError, sqlite3.Error) as e:  # e.g. disk full: the typed text must not get lost
+            if isinstance(e, sqlite3.Error):
+                log.error("Saving a snippet failed: %s", e)
             error.setText(str(e))
             error.show()
             return
@@ -3490,7 +3527,7 @@ def selftest(app):
     os.mkdir(outbox)
     folder, written, skipped = export_snippets(db, outbox, made)
     files = sorted(os.listdir(folder))
-    assert WIN or os.stat(folder).st_mode & 0o077 == 0, "only the user may read the folder"
+    assert os.stat(folder).st_mode == os.stat(outbox).st_mode, "usual permissions, another computer must read it"
     assert (written, skipped) == (len(samples), []) and files == sorted([
         "Reply%3A a%2Fb%3F.txt", "100% %2541 sure.txt", "%2Ehidden.txt", "%63on.txt", "same.txt", "Same (2).txt",
         "same (2) (2).txt", "No name%3A more.txt", "\u20ac" * 80 + ".txt"]), files
@@ -3528,6 +3565,9 @@ def selftest(app):
     accents = open_db(":memory:", secret)
     for text, name in (("composed", "Caf\u00e9"), ("combined", "Cafe\u0301")):  # one file name for macOS
         save_snippet(accents, text, name)
+    assert accents.execute("SELECT count(*) FROM items WHERE dect(name)='Caf\u00e9'").fetchone()[0] == 2, "names are NFC"
+    with accents:  # as stored before 1.7.0
+        accents.execute("UPDATE items SET name=enc(?) WHERE dect(text)='combined'", ("Cafe\u0301",))
     twins = os.path.join(tmp.name, "twins")
     os.mkdir(twins)
     real_strftime, time.strftime = time.strftime, lambda *_: "same second"
@@ -3542,23 +3582,52 @@ def selftest(app):
     finally:
         time.strftime = real_strftime
 
-    real_open = open
+    real_open, real_remove = open, os.remove
 
-    def picky_open(path, mode):  # fails after the file was created, like a full disk
-        file = real_open(path, mode)
-        if os.path.basename(path) == "Caf\u00e9.txt":
-            file.close()
-            raise OSError(28, "No space left on device", path)
-        return file
-    single = os.path.join(tmp.name, "single")
-    os.mkdir(single)
-    globals()["open"] = picky_open  # hides the built-in one
+    class FullDisk:  # the file is created, but writing fails
+        def __init__(self, path):
+            self.path = path
+            real_open(path, "xb").close()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def write(self, _):
+            raise OSError(28, "No space left on device", self.path)
+
+    def no_remove(path):
+        raise OSError(5, "Input/output error", path)
+
+    def export_failing(parent, fails, remove=real_remove):
+        os.mkdir(os.path.join(tmp.name, parent))
+        globals()["open"] = lambda path, mode: (  # hides the built-in one
+            FullDisk(path) if fails(os.path.basename(path)) else real_open(path, mode))
+        os.remove = remove
+        try:
+            return export_snippets(accents, os.path.join(tmp.name, parent))
+        finally:
+            del globals()["open"]
+            os.remove = real_remove
+    composed, full_disk = lambda file: file == "Caf\u00e9.txt", "The file cannot be written: No space left on device."
+    folder, written, skipped = export_failing("single", composed)
+    assert (written, skipped) == (1, [("Caf\u00e9", full_disk)])
+    assert os.listdir(folder) == ["Cafe\u0301.txt"], "one failure stops nothing, leaves no half file and frees the name"
+    folder, written, skipped = export_failing("pulled", composed, no_remove)
+    assert written == 1 and skipped[0][1] == full_disk + " An incomplete file may be left in the folder.", skipped
+    assert "Cafe\u0301 (2).txt" in os.listdir(folder), "the name of the left file stays taken"
+    folder, written, skipped = export_failing("none", lambda file: True)
+    assert written == 0 and len(skipped) == 2 and not os.path.exists(folder), "no empty folder stays"
+    accents.execute("CREATE TRIGGER no_mark BEFORE UPDATE ON items BEGIN SELECT raise(ABORT, 'disk full'); END")
     try:
-        folder, written, skipped = export_snippets(accents, single)
-    finally:
-        del globals()["open"]
-    assert (written, skipped) == (1, [("Caf\u00e9", "The file cannot be written: No space left on device.")])
-    assert os.listdir(folder) == ["Cafe\u0301 (2).txt"], "one failure stops nothing and leaves no half file"
+        save_snippet(accents, "half stored", "")
+        raise AssertionError("the error must reach the dialog")
+    except sqlite3.Error:
+        pass
+    accents.execute("DROP TRIGGER no_mark")
+    assert accents.execute("SELECT count(*) FROM items").fetchone()[0] == 2, "no plain entry may stay behind"
     split = text_file("Gru\u0308n.txt", b"split accent")
     assert import_snippets(accents, [split]) == (1, 0, [])
     assert accents.execute("SELECT count(*) FROM items WHERE dect(name)='Gr\u00fcn'").fetchone()[0] == 1
@@ -3634,13 +3703,39 @@ def selftest(app):
             for result, message in (
                     (OSError(28, "No space left", os.path.join(tmp.name, "all")), "nothing was written: No space left."),
                     (sqlite3.DatabaseError("malformed"), "nothing was written: malformed."),
-                    (("folder", 1, [("A", "why")]), "1 could not be exported and are missing:\n\nA: why")):
+                    (("folder", 1, [("A", "why")]), "1 could not be exported and are missing:\n\nA: why"),
+                    (("folder", 0, [("A", "why")]), "failed, no snippet was exported.\n\nA: why")):
                 globals()["export_snippets"] = lambda *_, result=result: failing(result)
                 QTimer.singleShot(100, lambda: in_file_dialog(os.path.join(tmp.name, "all")))
                 win.export_dialog(win)
                 assert said[-1].endswith(message), said[-1]
         finally:
             globals()["export_snippets"] = real_export
+        real_db, win.db = win.db, open_db(":memory:", secret)
+        try:
+            win.db.execute("DROP TABLE items")
+            QTimer.singleShot(100, close_message)
+            win.export_dialog(win)
+            assert "nothing was written: no such table" in said[-1], said[-1]
+        finally:
+            win.db.close()
+            win.db = real_db
+        db.execute("CREATE TEMP TRIGGER no_change BEFORE UPDATE ON main.items BEGIN SELECT raise(ABORT, 'disk full'); END")
+        db.execute("CREATE TEMP TRIGGER no_delete BEFORE DELETE ON main.items BEGIN SELECT raise(ABORT, 'disk full'); END")
+        db.execute("CREATE TEMP TRIGGER no_undo BEFORE INSERT ON main.items BEGIN SELECT raise(ABORT, 'disk full'); END")
+        lost = win.deleted
+        try:
+            win.deleted = [([(999999, 0, "h", None, None, "x", 0, None, 0)], [])]
+            for change in (lambda: win.rename(plain, "New"), lambda: win.toggle_pin(win.find(plain)),
+                           lambda: win.delete(win.find(plain)), win.undo_delete):
+                win.hint.setText("")
+                change()
+                assert win.hint.text() == "This could not be saved: disk full."
+            assert len(win.deleted) == 1, "the next undo can still restore it"
+        finally:
+            win.deleted = lost
+            for name in ("no_change", "no_delete", "no_undo"):
+                db.execute(f"DROP TRIGGER {name}")
 
         def save_on_full_disk():  # the dialog must stay open and say why
             dialog = app.activeModalWidget()
@@ -3654,9 +3749,9 @@ def selftest(app):
             win.edit_snippet(None)
         finally:
             db.execute("DROP TRIGGER no_space")
-        assert said[-1] == "disk full", said[-1]
+        assert said[-1] == "disk full" and records[-1] == "Saving a snippet failed: disk full", (said[-1], records[-1])
         ours = [line for line in records if line.startswith("Snippets ")]
-        assert len(ours) == 4 and not any("Letter" in line or tmp.name in line for line in records), records
+        assert len(ours) == 5 and "failed: 1 ['why']" in ours[-1] and not any("Letter" in line or tmp.name in line for line in records), records
     finally:
         log.removeHandler(handler)
         log.setLevel(level)

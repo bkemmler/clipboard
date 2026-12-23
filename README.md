@@ -449,11 +449,12 @@ Use this to move snippets to another computer or to keep a copy.
   choose **Export snippets...** in the context menu (other entries in the
   selection are left out). Choose a folder; Clipboard creates a new folder in it,
   e.g. `Clipboard-Snippets-2026-12-23-143000`, and never overwrites anything.
-- **The exported files are not encrypted**, unlike the history. The new folder is
-  created for your user account only, but on a USB stick or in a synced folder
-  anyone who can open it can read the snippets.
+- **The exported files are not encrypted**, unlike the history. The new folder has
+  the usual permissions of its place, so that another computer can open it.
+  Anyone who can open the folder can read the snippets.
 - A snippet that cannot be written (e.g. path too long on Windows, disk full) is
-  left out and listed with the reason; the others are still exported.
+  left out and listed with the reason; the others are still exported. If the
+  drive is gone, an incomplete file may be left in the folder; the message says so.
 - Each snippet is one UTF-8 `.txt` file with exactly its text; placeholders stay
   as they are. The file name is the name of the snippet, or the start of the text
   if it has none. Characters that are not allowed in file names are written as a
