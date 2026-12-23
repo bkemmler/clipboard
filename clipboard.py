@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS, Windows 11).
 
-Version: 1.7.0
+Version: 1.8.0
 Changelog:
+  1.8.0  2026-12-23  Second hotkey "Paste without formatting" (P26, off until set in the settings): pastes the current
+                     clipboard as plain text without opening the picker. The search takes several words, each must occur,
+                     in any order, in the name or the text (P2). Snippets: choice lists {input:Name=One|Two} (P24) and
+                     dates like {date+14} or {date:DD.MM.YYYY} (P15). Pause for 15 minutes or 1 hour (S2).
   1.7.0  2026-12-23  Export and import of snippets as text files (P25): "Export snippets..." in the context menu, "Export
                      all..." and "Import..." in the settings. One .txt per snippet, the file name is the name; an
                      import only adds. Fix: a new snippet no longer pushes the oldest entry out of a full history.
@@ -108,6 +112,7 @@ Requires: Python 3.9+, PyQt6, cryptography, keyring, pynput (Linux, Windows) or 
 """
 import argparse
 import contextlib
+import datetime
 import hashlib
 import hmac
 import json
@@ -138,7 +143,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabBar, QToolButton,
                              QVBoxLayout, QWidget)
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -159,9 +164,10 @@ HOTKEY = "<cmd>+<shift>+v" if MAC else "<cmd>+<alt>+v" if WIN else "<cmd>+v"
 # P1: modifiers in the order of the display, with their Carbon flag (macOS) and the name users know
 MODIFIERS = {"<cmd>": (0x100, "Cmd" if MAC else "Win" if WIN else "Super"), "<ctrl>": (0x1000, "Control" if MAC else "Ctrl"),
              "<alt>": (0x800, "Option" if MAC else "Alt"), "<shift>": (0x200, "Shift")}
-# Copy and paste keys; Clipboard sends the paste ones itself, as a hotkey they would open its window again
+# Copy and paste keys; Clipboard sends the paste ones itself, as a hotkey they would open its window again. Windows: many
+# apps paste with Ctrl+Shift+V and get the key too, the text would arrive twice
 RESERVED = {("<cmd>" if MAC else "<ctrl>") + "+" + key for key in "cxv"} | (
-    set() if MAC or WIN else {"<ctrl>+<shift>+c", "<ctrl>+<shift>+v"})
+    set() if MAC else {"<ctrl>+<shift>+v"} if WIN else {"<ctrl>+<shift>+c", "<ctrl>+<shift>+v"})
 # shortcut: fixed wait for the previous app to regain focus, make it a setting if slow machines miss pastes
 PASTE_DELAY_MS = 150
 # shortcut: key code 9 is the V key on QWERTY/QWERTZ, map it via the layout for Dvorak & co.
@@ -172,8 +178,13 @@ PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V
               "Direct paste is off (see clipboard.log): the entry goes to the clipboard, press Ctrl+V.")
 ITEM_COLUMNS = "id, ts, hash, text, thumb, label, pinned, name, snippet"  # P23: what undo_delete() writes back
 NOT_TOGETHER = "Images cannot be pasted together with other entries, nor files together with text."  # P22
-# P15, P24: what a snippet may contain, e.g. {date} or {input:Name=Default}
-PLACEHOLDER = re.compile(r"\{(?:(date|time|clipboard)|input:[ \t]*([^{}=\s][^{}=\r\n]*)(?:=([^{}\r\n]*))?)\}")
+# P15, P24: what a snippet may contain, e.g. {date+14:DD.MM.YYYY} or {input:Name=Default}. A date format with other
+# letters (MMMM, hh) is no placeholder, so the typo stays visible in the pasted text.
+PLACEHOLDER = re.compile(
+    r"\{(?:(?P<word>time|clipboard)"
+    r"|(?P<date>date)(?P<days>[+-][0-9]{1,5})?(?::(?=[^{}]*[YMD])(?P<format>(?:YYYY(?!Y)|(?<!Y)YY(?!Y)|(?<!M)MM(?!M)"
+    r"|(?<!D)DD(?!D)|(?![{}\r\n])[\W\d_])+))?"
+    r"|input:[ \t]*(?P<name>[^{}=\s][^{}=\r\n]*)(?:=(?P<default>[^{}\r\n]*))?)\}")
 # P25: what a file name must not contain on any of the systems, written as %XX: forbidden characters, a % that looks like
 # such a code, a leading dot (hidden file) and the first letter of a Windows device name
 NOT_IN_FILE_NAMES = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]|%(?=[0-7][0-9A-F])|^\.|'
@@ -254,6 +265,12 @@ def marked_secret(md):
     """S1: a password manager or (Windows) the copying app asks histories not to record this content."""
     return any(marker in name for name in md.formats() for marker in SECRET_MARKERS) or any(
         OPT_OUT in name and bytes(md.data(name))[:4] == bytes(4) for name in md.formats())
+
+
+def secret_marks(md):
+    """S1: the password-manager formats of this content (name -> data), to keep them on text made from it."""
+    return {name: md.data(name) for name in (md.formats() if md else ())
+            if any(marker in name for marker in SECRET_MARKERS + (OPT_OUT,))}
 
 
 class WrongKey(Exception):
@@ -375,10 +392,17 @@ def local_paths(uri_list):
 NEWEST = "max(?, coalesce((SELECT max(ts) FROM items), 0) + 1e-6)"  # SQL: strictly newest, even on clock ties
 
 
-def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY_BYTES, skip_secrets=True):
+def keyed_hash(db, seen):
+    """The keyed hash (S6) of the content of a "seen" token, see save()."""
+    return str(db.execute("SELECT mac(?)", (seen.partition("|")[0],)).fetchone()[0])
+
+
+def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY_BYTES, skip_secrets=True,
+         paused_hash=""):
     """Store one clipboard content. Returns a "seen" token (hash + format names) for `last`, or None.
 
     store=False only computes the token (pause: the content counts as seen, nothing is written).
+    paused_hash: S2, keyed hash of content from a pause, it is not stored later either.
     skip_secrets: S1, content a password manager marks as secret is not stored (setting "skip_secrets")."""
     if md is None:  # empty clipboard
         return None
@@ -422,7 +446,7 @@ def save(db, md, last=None, store=True, max_items=MAX_ITEMS, max_bytes=MAX_ENTRY
     digest = h.hexdigest()
     # "Already seen" also depends on the format names: the same text copied again with HTML is news.
     seen = digest + "|" + ",".join(sorted(formats))
-    if seen == last or not store:
+    if seen == last or not store or paused_hash and paused_hash == keyed_hash(db, seen):
         return seen
 
     row = db.execute("SELECT id FROM items WHERE hash=mac(?)", (digest,)).fetchone()  # S6: only the keyed hash
@@ -609,18 +633,27 @@ def input_fields(texts):
     """P24: the input fields of snippets as name -> default, each name once (the first default that is not empty)."""
     fields = {}
     for text in texts:
-        for _, name, default in PLACEHOLDER.findall(text):
-            if name:
-                fields[name.strip()] = fields.get(name.strip()) or default
+        for match in PLACEHOLDER.finditer(text):
+            if match["name"]:
+                name = match["name"].strip()
+                fields[name] = fields.get(name) or match["default"] or ""
     return fields
 
 
 def fill_placeholders(text, clipboard, inputs=None):
     """P15: {date}, {time} and {clipboard} (the text on the clipboard, empty if none) in a snippet at paste time,
     P24: {input:Name} from `inputs`. Other braces stay as typed. One pass, so braces in the values are not replaced."""
-    now = time.localtime()
-    values = {"date": time.strftime("%Y-%m-%d", now), "time": time.strftime("%H:%M", now), "clipboard": clipboard}
-    return PLACEHOLDER.sub(lambda m: values[m[1]] if m[1] else (inputs or {}).get(m[2].strip(), ""), text)
+    now = datetime.datetime.now()
+
+    def value(match):
+        if match["name"]:
+            return (inputs or {}).get(match["name"].strip(), "")
+        if match["word"]:
+            return clipboard if match["word"] == "clipboard" else f"{now:%H:%M}"
+        day = now.date() + datetime.timedelta(days=int(match["days"] or 0))
+        parts = {"YYYY": f"{day.year}", "YY": f"{day:%y}", "MM": f"{day:%m}", "DD": f"{day:%d}"}
+        return re.sub("YYYY|YY|MM|DD", lambda part: parts[part[0]], match["format"] or "YYYY-MM-DD")
+    return PLACEHOLDER.sub(value, text)
 
 
 def join_entries(texts):
@@ -898,6 +931,8 @@ def shows_db_error(method):
 
 class Window(QWidget):
     hotkey = pyqtSignal()  # Linux: emitted from the pynput thread, Qt queues it into the GUI thread
+    plain_hotkey = pyqtSignal()  # P26: the second hotkey, like `hotkey`
+    pause_changed = pyqtSignal()  # S2: for the tray icon, a timed pause ends by itself
     ocr_done = pyqtSignal(object, int, object)  # P18: job, item id, text or exception; from the OCR thread
 
     def __init__(self, db, settings, db_path=None):
@@ -914,6 +949,11 @@ class Window(QWidget):
         # shortcut: a hanging network mount still stalls the popup once, skip such paths if that happens
         self.exists = {}
         self.paused = settings.value("paused", False, type=bool)
+        # S2: what was copied last in a pause stays unrecorded until something else is copied, also after a restart
+        self.paused_hash = settings.value("paused_hash", "", type=str)
+        # S2: checks the clock, one long timer would stand still while the computer sleeps. Runs in a timed pause only.
+        self.pause_timer = QTimer(self, interval=1000, timeout=self.check_pause)
+        self.release_timer = QTimer(self, interval=20, timeout=self.paste_when_released)  # P26
         self.load_settings()
         self.send_paste = None  # set by start_hotkey(); None = clipboard-only mode
         self.ocr, self.ocr_job = ocr_image, None  # P18: engine (the selftest puts in a stub), running recognition
@@ -980,6 +1020,7 @@ class Window(QWidget):
         for n in range(1, 10):  # P5; Qt maps Ctrl to Cmd on macOS, Alt is Option there
             QShortcut(QKeySequence(f"Alt+{n}"), self).activated.connect(lambda n=n: self.paste_row(n - 1))
         self.hotkey.connect(self.popup)
+        self.plain_hotkey.connect(self.paste_plain)
         self.ocr_done.connect(self.ocr_finished)
 
         QApplication.clipboard().dataChanged.connect(self.capture)
@@ -990,6 +1031,9 @@ class Window(QWidget):
             self.timer = QTimer(self, interval=500, timeout=self.capture)
             self.timer.start()
         self.capture()
+        if self.paused and self.paused_until:
+            self.pause_timer.start()
+            self.check_pause()
         self.refresh()
 
     def load_settings(self):
@@ -1010,6 +1054,13 @@ class Window(QWidget):
                 self.hotkey_code = number("hotkey_keycode", MAC_KEY_V, 0, 127)
             else:
                 self.hotkey_spec = HOTKEY
+        self.plain_spec, self.plain_code = s.value("plain_hotkey", "", type=str), MAC_KEY_V  # P26, "" = none
+        if MAC:
+            if s.contains("plain_hotkey_keycode"):
+                self.plain_code = number("plain_hotkey_keycode", MAC_KEY_V, 0, 127)
+            else:
+                self.plain_spec = ""
+        self.paused_until = number("paused_until", 0, 0, 2 ** 31 - 1)  # S2: Unix time, 0 = until resumed
         self.skip_secrets = s.value("skip_secrets", True, type=bool)  # S1
         self.open_at = "last" if s.value("open_at", "mouse", type=str) == "last" else "mouse"  # P1
 
@@ -1119,12 +1170,16 @@ class Window(QWidget):
     def capture(self):
         try:
             digest = save(self.db, QApplication.clipboard().mimeData(), self.last, not (self.paused or self.locked),
-                          self.max_items, self.max_bytes, self.skip_secrets)
+                          self.max_items, self.max_bytes, self.skip_secrets, self.paused_hash)
         except Exception:
             log.exception("Capturing the clipboard failed")
             return
         if digest and digest != self.last:
             self.last = digest
+            if not self.locked and (  # locked: the stand-in list has another key
+                    self.paused or self.paused_hash and self.paused_hash != keyed_hash(self.db, digest)):
+                self.paused_hash = keyed_hash(self.db, digest) if self.paused else ""
+                self.settings.setValue("paused_hash", self.paused_hash)
             if not (self.paused or self.locked):
                 self.refresh(select=self.order if self.isVisible() else ())  # keep the choice
 
@@ -1135,14 +1190,16 @@ class Window(QWidget):
         blocker = QSignalBlocker(self.list)  # until the end, also after an error; the selection is set there in order
         self.list.clear()
         self.info.clear()
-        pattern = self.search.text().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        # S6: content is decrypted in SQL functions; without a search term the filter is skipped (O6)
+        words = [f"%{word}%" for word in  # P2: each must occur, in the name or the content
+                 self.search.text().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").split()]
+        # S6: content is decrypted in SQL functions; without a search term nothing is decrypted for the filter (O6)
         rows = self.db.execute(  # O6: only the start of long texts, the row shows two lines
             "SELECT id, dect(name), dect(label), dec(thumb), ts, pinned, substr(dect(text), 1, 400), "
             "(SELECT dec(data) FROM formats WHERE item_id=items.id AND mime='text/uri-list'), snippet "
-            f"FROM items WHERE {FILTERS[max(0, self.filter.currentIndex())][1]} AND (?1 = '%%' OR "
-            "coalesce(dect(text), dect(label)) LIKE ?1 ESCAPE '\\' OR dect(name) LIKE ?1 ESCAPE '\\') "
-            "ORDER BY pinned DESC, ts DESC, id DESC", (f"%{pattern}%",))
+            f"FROM items WHERE {FILTERS[max(0, self.filter.currentIndex())][1]} AND NOT EXISTS (SELECT 1 FROM json_each(?) "
+            "WHERE NOT (coalesce(dect(items.text), dect(items.label), '') LIKE value ESCAPE '\\' "
+            "OR coalesce(dect(items.name), '') LIKE value ESCAPE '\\')) "
+            "ORDER BY pinned DESC, ts DESC, id DESC", (json.dumps(words),))
         style, today = self.style(), time.strftime("%Y-%m-%d")
         alt = "⌥" if MAC else "Alt+"
         for n, (item_id, name, label, thumb, ts, pinned, text, uris, typed) in enumerate(rows):  # typed: P13 snippet
@@ -1594,12 +1651,30 @@ class Window(QWidget):
         log.info("History cleared, %d entries removed", count)
         self.refresh()
 
-    def set_paused(self, paused):
-        """S2: stops recording, kept across restarts."""
+    def set_paused(self, paused, minutes=0):
+        """S2: stops recording, for some minutes or (0) until resumed; kept across restarts."""
+        self.capture()  # copied before the switch but not seen yet: belongs to the state until now
         self.paused = paused
+        self.paused_until = int(time.time()) + minutes * 60 if paused and minutes else 0
         self.settings.setValue("paused", paused)
+        self.settings.setValue("paused_until", self.paused_until)
         self.settings.sync()
-        log.info("Recording %s", "paused" if paused else "resumed")
+        if self.paused_until:
+            self.pause_timer.start()
+        else:
+            self.pause_timer.stop()
+        log.info("Recording %s", self.pause_text() or "resumed")
+        self.pause_changed.emit()
+
+    def check_pause(self):
+        if time.time() >= self.paused_until:  # noticed up to 1 s late: what is copied in that second is not recorded
+            self.set_paused(False)
+
+    def pause_text(self):
+        """S2: "paused", "paused until 14:05" or "" for the tray icon and the log."""
+        if not self.paused:
+            return ""
+        return "paused" + time.strftime(" until %H:%M", time.localtime(self.paused_until)) * bool(self.paused_until)
 
     def contents(self, ids):
         """P22: ([(snippet, text or None)], file paths) of the entries. Paths only if all of them are files; texts is
@@ -1638,10 +1713,8 @@ class Window(QWidget):
         """Puts an entry on the clipboard; `text` instead pastes that plain text (P17: edited before pasting; P15:
         built from a snippet; P22: from several entries), `files` that list of files (P22)."""
         try:
-            clip = QApplication.clipboard().mimeData()
             # S1: text built from a secret clipboard ({clipboard}, edited) keeps its password-manager marks
-            secrets = {name: clip.data(name) for name in (clip.formats() if clip else ())
-                       if any(marker in name for marker in SECRET_MARKERS + (OPT_OUT,))}
+            secrets = secret_marks(QApplication.clipboard().mimeData())
             md = load(self.db, item.data(ID)) if text is None and not files else QMimeData()
             built = text is not None
             if built:
@@ -1700,6 +1773,43 @@ class Window(QWidget):
             self.send_paste()
         except Exception:
             log.exception("Sending the paste keystroke failed")
+
+    def paste_plain(self):
+        """P26: the second hotkey pastes the current clipboard as plain text and leaves only that text on it. Nothing
+        happens with images, files or an empty clipboard."""
+        if self.release_timer.isActive():  # X11 repeats a held hotkey
+            return
+        try:
+            self.capture()  # macOS polls: what was copied just now still belongs into the history as it is
+            clip = QApplication.clipboard().mimeData()
+            if (clip is None or not clip.text() or any(url.isLocalFile() for url in clip.urls())
+                    or clip.hasImage() and not clip.hasFormat("text/plain")):  # an image with its address
+                return
+            md = QMimeData()
+            md.setText(clip.text())
+            for name, value in secret_marks(clip).items():
+                md.setData(name, value)
+            # counts as seen: it may be from a pause or deleted, and must not enter the history this way
+            self.last = save(self.db, md, self.last, store=False, skip_secrets=self.skip_secrets) or self.last
+            QApplication.clipboard().setMimeData(md)
+        except Exception:
+            log.exception("Pasting without formatting failed")
+            return
+        self.release_by = time.monotonic() + 3
+        self.release_timer.start()
+
+    def paste_when_released(self):
+        """P26: the keys of the hotkey are still down, Ctrl+V would arrive as Ctrl+Alt+V."""
+        if keys_held():
+            if time.monotonic() > self.release_by:
+                self.release_timer.stop()
+                log.info("Paste without formatting: the keys were held too long, the text is on the clipboard")
+            return
+        self.release_timer.stop()
+        if MAC and QApplication.platformName() == "cocoa":  # not in the offscreen selftest
+            update_paste(self)
+        if self.send_paste:
+            self.send_keystroke()
 
     def popup(self):
         """Hotkey: show the window at the mouse pointer, kept inside the screen."""
@@ -1786,17 +1896,57 @@ def hotkey_problem(spec):
     return None
 
 
+def same_keys(spec, other):
+    """P26: the same hotkey, however it was typed: "<shift>+<ctrl>+K" is "<ctrl>+<shift>+k"."""
+    return set(spec.lower().split("+")) == set(other.lower().split("+"))
+
+
+def keys_held():
+    """P26: whether a key that disturbs Ctrl+V is down right now, also while another app has the focus: Ctrl, Alt, Shift
+    or Cmd/Win, on X11 also V, because the system drops the press of a key that is already down."""
+    if WIN:  # Qt's answer is only up to date for the active window there
+        import ctypes
+        return any(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000 for vk in (0x10, 0x11, 0x12, 0x5B, 0x5C))
+    Mod = Qt.KeyboardModifier
+    if QApplication.queryKeyboardModifiers() & (Mod.ShiftModifier | Mod.ControlModifier | Mod.AltModifier | Mod.MetaModifier):
+        return True
+    if QApplication.platformName() != "xcb":
+        return False
+    try:
+        from Xlib import XK, display
+        screen = display.Display()
+        try:
+            code = screen.keysym_to_keycode(XK.XK_v)
+            return bool(screen.query_keymap()[code // 8] >> code % 8 & 1)
+        finally:
+            screen.close()
+    except Exception as e:  # then paste right away
+        log.warning("Reading the pressed keys failed: %r", e)
+        return False
+
+
 class HotkeyEdit(QLineEdit):
-    """P1: records the hotkey. After a click or Tab it waits for the first usable combination; Esc keeps the old one."""
-    HINT = "To change the hotkey, click its field and press the keys."
+    """P1: records a hotkey. After a click or Tab it waits for the first usable combination; Esc keeps the old one.
+    An empty `spec` means no hotkey (P26)."""
+    HINT = "To change a hotkey, click its field and press the keys."
     MODIFIER_KEYS = (Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt, Qt.Key.Key_Meta, Qt.Key.Key_AltGr,
                      Qt.Key.Key_Super_L, Qt.Key.Key_Super_R, Qt.Key.Key_CapsLock, Qt.Key.Key_NumLock)
 
-    def __init__(self, spec, code, hint):
-        super().__init__(readOnly=True, placeholderText="Press the keys, Esc cancels")
-        self.setAccessibleName("Hotkey")
+    def __init__(self, spec, code, hint, name="Hotkey", other=None):
+        super().__init__(readOnly=True, accessibleName=name)
         self.hint = hint  # label for the instruction or the reason of a refusal
+        self.other = other  # P26: the field of the other hotkey, both must differ
         self.set(spec, code)
+
+    def take(self, spec, code):
+        """Sets a hotkey the user chose, or tells why not."""
+        problem = hotkey_problem(spec)
+        if not problem and self.other and same_keys(spec, self.other.spec):
+            problem = f"{hotkey_text(spec)} is already the other hotkey."
+        if problem:
+            self.hint.setText(problem)
+        else:
+            self.set(spec, code)
 
     def set(self, spec, code):
         self.spec, self.code = spec, code
@@ -1804,10 +1954,12 @@ class HotkeyEdit(QLineEdit):
 
     def start(self):
         self.recording = True
+        self.setPlaceholderText("Press the keys, Esc cancels")
         self.clear()
 
     def stop(self):
         self.recording = False
+        self.setPlaceholderText("None")
         self.setText(hotkey_text(self.spec))
         self.hint.setText(self.HINT)
 
@@ -1839,12 +1991,7 @@ class HotkeyEdit(QLineEdit):
         elif event.key() == Qt.Key.Key_Escape:
             self.stop()
         elif event.key() not in self.MODIFIER_KEYS:
-            spec = hotkey_from_event(event)
-            problem = hotkey_problem(spec)
-            if problem:
-                self.hint.setText(problem)
-            else:
-                self.set(spec, event.nativeVirtualKey())
+            self.take(hotkey_from_event(event), event.nativeVirtualKey())
 
 
 def hotkey_matcher(keyboard, spec, emit, canonical):
@@ -1889,12 +2036,21 @@ def hotkey_matcher(keyboard, spec, emit, canonical):
     return press, release
 
 
-def hotkey_pynput(win):
-    """Linux/X11 and Windows: hotkey listener thread and paste keystroke (XTest, SendInput) via pynput. Returns the
-    paste function. Windows: neither reaches windows that run as administrator (UIPI)."""
+def hotkey_pynput(win, hotkeys):
+    """Linux/X11 and Windows: listener thread for the hotkeys (see start_hotkey) and paste keystroke (XTest, SendInput)
+    via pynput. Returns the paste function. Windows: neither reaches windows that run as administrator (UIPI)."""
     from pynput import keyboard
-    press, release = hotkey_matcher(keyboard, win.hotkey_spec, win.hotkey.emit, lambda key: listener.canonical(key))
-    listener = keyboard.Listener(on_press=press, on_release=release)
+    matchers = [hotkey_matcher(keyboard, spec, signal.emit, lambda key: listener.canonical(key))
+                for spec, _, signal in hotkeys]
+
+    def on_press(key, injected=False):
+        for press, _ in matchers:
+            press(key, injected)
+
+    def on_release(key, injected=False):
+        for _, release in matchers:
+            release(key, injected)
+    listener = keyboard.Listener(on_press=on_press, on_release=on_release)
     listener.daemon = True
     listener.start()
     win.hotkey_off = listener.stop
@@ -1941,9 +2097,10 @@ def paste_in_terminal():
         return False
 
 
-def hotkey_mac(win):
-    """macOS: registers the hotkey with the system (Carbon, on the main thread). It needs no permission, because the
-    app never sees other keys, and the front app does not get the hotkey (many use Cmd+Shift+V themselves).
+def hotkey_mac(win, hotkeys):
+    """macOS: registers the hotkeys (see start_hotkey) with the system (Carbon, on the main thread). It needs no
+    permission, because the app never sees other keys, and the front app does not get them (many use Cmd+Shift+V
+    themselves).
 
     pynput is not used here: its listener thread and controller query the keyboard layout
     concurrently, which crashed Python (segfault in keycode_context)."""
@@ -1958,10 +2115,14 @@ def hotkey_mac(win):
         carbon.GetApplicationEventTarget.argtypes = []
         carbon.GetApplicationEventTarget.restype = c_void_p
         carbon.InstallEventHandler.argtypes = [c_void_p, callback, c_ulong, c_void_p, c_void_p, POINTER(c_void_p)]
+        carbon.GetEventParameter.argtypes = [c_void_p, c_uint32, c_uint32, c_void_p, c_ulong, c_void_p, c_void_p]
 
         @callback
         def on_hotkey(call, event, data):
-            QTimer.singleShot(0, win.popup)
+            which = Pair(0, 1)
+            # kEventParamDirectObject "----", typeEventHotKeyID "hkid": the id given to RegisterEventHotKey
+            carbon.GetEventParameter(event, 0x2D2D2D2D, 0x686B6964, None, ctypes.sizeof(which), None, byref(which))
+            QTimer.singleShot(0, win.paste_plain if which.second == 2 else win.popup)  # P26: the second one
             return 0
         pressed = Pair(0x6B657962, 5)  # kEventClassKeyboard "keyb", kEventHotKeyPressed
         status = carbon.InstallEventHandler(carbon.GetApplicationEventTarget(), on_hotkey, 1, byref(pressed), None,
@@ -1969,16 +2130,18 @@ def hotkey_mac(win):
         if status:
             raise RuntimeError(f"InstallEventHandler: error {status}")
         win.hotkey_parts = carbon, on_hotkey  # keep it alive: macOS calls it
-    carbon, registered = win.hotkey_parts[0], c_void_p()
+    carbon, registered = win.hotkey_parts[0], []
     carbon.RegisterEventHotKey.argtypes = [c_uint32, c_uint32, Pair, c_void_p, c_uint32, POINTER(c_void_p)]
     carbon.UnregisterEventHotKey.argtypes = [c_void_p]
-    modifiers = sum(flag for part, (flag, _) in MODIFIERS.items() if part in win.hotkey_spec)
-    # the id is any pair unique in this app
-    status = carbon.RegisterEventHotKey(win.hotkey_code, modifiers, Pair(0x436C6970, 1),
-                                        carbon.GetApplicationEventTarget(), 0, byref(registered))
-    if status:
-        raise RuntimeError(f"RegisterEventHotKey: error {status}")
-    win.hotkey_off = lambda: carbon.UnregisterEventHotKey(registered)
+    win.hotkey_off = lambda: sum(abs(carbon.UnregisterEventHotKey(ref)) for ref in registered)  # 0 = no error
+    for number, (spec, code, _) in enumerate(hotkeys, 1):
+        modifiers, ref = sum(flag for part, (flag, _) in MODIFIERS.items() if part in spec), c_void_p()
+        # the id is any pair unique in this app
+        status = carbon.RegisterEventHotKey(code, modifiers, Pair(0x436C6970, number),
+                                            carbon.GetApplicationEventTarget(), 0, byref(ref))
+        if status:
+            raise RuntimeError(f"RegisterEventHotKey: error {status}")
+        registered.append(ref)
 
 
 def paste_mac():
@@ -1991,7 +2154,7 @@ def paste_mac():
 
 
 def stop_hotkey(win):
-    """Switches the global hotkey off. Returns True if it was active."""
+    """Switches the global hotkeys off. Returns True if one was active."""
     off, win.hotkey_off = win.hotkey_off, None
     if off:
         off()
@@ -1999,24 +2162,32 @@ def stop_hotkey(win):
 
 
 def start_hotkey(win):
-    """Sets up the global hotkey and the paste keystroke (win.send_paste, None: the user pastes). Returns False if the
-    hotkey does not work."""
+    """Sets up the global hotkeys (the one for the picker, then P26 if set) and the paste keystroke (win.send_paste,
+    None: the user pastes). Returns the ones that do not work, [] if all is well."""
+    both = [(win.hotkey_spec, win.hotkey_code, win.hotkey)]
+    if win.plain_spec:
+        both.append((win.plain_spec, win.plain_code, win.plain_hotkey))
+    for wanted in (both, both[:1], both[1:]) if len(both) > 1 else (both,):  # one that fails must not stop the other
+        stop_hotkey(win)
+        win.send_paste = None
+        try:
+            for spec, _, _ in wanted:  # looser than hotkey_problem(): hotkeys typed in before 1.5.0 stay valid
+                if not re.search(r"<(ctrl|alt|cmd|shift|f\d+)>", spec):
+                    raise ValueError(f"{spec} needs a modifier (<ctrl>, <alt>, <cmd> or <shift>), else typing triggers it")
+            if len(wanted) > 1 and same_keys(win.hotkey_spec, win.plain_spec):  # settings.ini edited by hand
+                raise ValueError("both hotkeys are the same")
+            if MAC:
+                hotkey_mac(win, wanted)  # works without the permission, which is only for pasting
+                log.info("Direct paste: %s", "allowed" if update_paste(win) else "missing")
+            else:
+                win.send_paste = hotkey_pynput(win, wanted)
+            log.info("Global hotkey %s active", " and ".join(spec for spec, _, _ in wanted))
+            return [hotkey[0] for hotkey in both if hotkey not in wanted]
+        except Exception as e:  # library missing, no X display reachable, or invalid hotkey setting
+            log.warning("Global hotkey %s unavailable: %s", " and ".join(spec for spec, _, _ in wanted), e)
     stop_hotkey(win)
-    win.send_paste = None
-    try:
-        # looser than hotkey_problem(): hotkeys typed in before 1.5.0 stay valid
-        if not re.search(r"<(ctrl|alt|cmd|shift|f\d+)>", win.hotkey_spec):
-            raise ValueError("it needs a modifier (<ctrl>, <alt>, <cmd> or <shift>), else typing opens the picker")
-        if MAC:
-            hotkey_mac(win)  # works without the permission, which is only for pasting
-            log.info("Direct paste: %s", "allowed" if update_paste(win) else "missing")
-        else:
-            win.send_paste = hotkey_pynput(win)
-    except Exception as e:  # library missing, no X display reachable, or invalid hotkey setting
-        log.warning("Global hotkey %s unavailable, open the window from the tray icon: %s", win.hotkey_spec, e)
-        return False
-    log.info("Global hotkey %s active", win.hotkey_spec)
-    return True
+    log.warning("No global hotkey is active, open the window from the tray icon")
+    return [hotkey[0] for hotkey in both]
 
 
 def mac_permission(request=False):
@@ -2271,14 +2442,19 @@ def edit_dialog(win, text):
 
 
 def input_dialog(win, fields):
-    """P24: asks for the input fields (name -> default). Returns name -> typed text (Enter) or None (Esc)."""
+    """P24: asks for the input fields (name -> default, a choice list if it has a "|"). Returns name -> value (Enter)
+    or None (Esc)."""
     dialog = QDialog(win)
     dialog.setWindowTitle("Fill in snippet")
     dialog.setMinimumWidth(400)
     form = QFormLayout(dialog)
     edits = {}
     for name, default in fields.items():
-        edits[name] = QLineEdit(default, accessibleName=name)
+        if "|" in default:
+            edits[name] = QComboBox(accessibleName=name)
+            edits[name].addItems(dict.fromkeys(choice.strip() for choice in default.split("|")))
+        else:
+            edits[name] = QLineEdit(default, accessibleName=name)
         form.addRow(QLabel(name, textFormat=Qt.TextFormat.PlainText), edits[name])
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
     paste = QPushButton("Paste")
@@ -2289,16 +2465,20 @@ def input_dialog(win, fields):
     buttons.rejected.connect(dialog.reject)  # Esc too
     first = next(iter(edits.values()))
     first.setFocus()
-    first.selectAll()
-    return {name: edit.text() for name, edit in edits.items()} if dialog.exec() else None
+    if isinstance(first, QLineEdit):
+        first.selectAll()
+    return {name: edit.text() if isinstance(edit, QLineEdit) else edit.currentText()
+            for name, edit in edits.items()} if dialog.exec() else None
 
 
 def settings_dialog(win):
-    """O1: history size, size limit, hotkey and autostart. Values apply at once and are kept in settings.ini."""
-    def store_hotkey(spec, code):
+    """O1: history size, size limit, hotkeys and autostart. Values apply at once and are kept in settings.ini."""
+    def store_hotkeys(spec, code, plain_spec, plain_code):
         win.settings.setValue("hotkey", spec)
+        win.settings.setValue("plain_hotkey", plain_spec)
         if MAC:
             win.settings.setValue("hotkey_keycode", code)
+            win.settings.setValue("plain_hotkey_keycode", plain_code)
     for dialog in win.findChildren(QDialog, "settings"):
         if dialog.isVisible():  # the tray menu may still work: a second one would overwrite the values of the first
             dialog.raise_()
@@ -2312,10 +2492,17 @@ def settings_dialog(win):
     hint = QLabel()
     hotkey = HotkeyEdit(win.hotkey_spec, win.hotkey_code, hint)
     reset = QPushButton("Reset to default", autoDefault=False)
-    reset.clicked.connect(lambda: hotkey.set(HOTKEY, MAC_KEY_V))
+    reset.clicked.connect(lambda: hotkey.take(HOTKEY, MAC_KEY_V))
     hotkey_row = QHBoxLayout()
     hotkey_row.addWidget(hotkey, 1)
     hotkey_row.addWidget(reset)
+    plain = HotkeyEdit(win.plain_spec, win.plain_code, hint, "Paste without formatting", hotkey)  # P26
+    hotkey.other = plain
+    remove = QPushButton("Remove", autoDefault=False)
+    remove.clicked.connect(lambda: plain.set("", MAC_KEY_V))
+    plain_row = QHBoxLayout()
+    plain_row.addWidget(plain, 1)
+    plain_row.addWidget(remove)
     autostart = QCheckBox(checked=autostart_on())
     secrets = QCheckBox(checked=win.skip_secrets)  # S1
     secrets.setToolTip("Password managers such as KeePassXC or 1Password mark copied passwords")
@@ -2325,6 +2512,7 @@ def settings_dialog(win):
     form.addRow("History size (entries)", size)
     form.addRow("Size limit per entry", limit)
     form.addRow("Hotkey", hotkey_row)
+    form.addRow("Hotkey: paste without formatting", plain_row)
     form.addRow(hint)
     form.addRow("Start at login", autostart)
     form.addRow("Skip passwords from password managers", secrets)
@@ -2344,23 +2532,29 @@ def settings_dialog(win):
         if was_active:
             start_hotkey(win)
         return
-    old_hotkey = win.hotkey_spec, win.hotkey_code
+    old = (win.hotkey_spec, win.hotkey_code), (win.plain_spec, win.plain_code)
     win.settings.setValue("history_size", size.value())
     win.settings.setValue("max_entry_mb", limit.value())
     win.settings.setValue("skip_secrets", secrets.isChecked())
     win.settings.setValue("open_at", "last" if open_at.currentIndex() else "mouse")
-    store_hotkey(hotkey.spec, hotkey.code)
+    store_hotkeys(hotkey.spec, hotkey.code, plain.spec, plain.code)
     win.settings.sync()
     win.load_settings()
-    log.info("Settings saved: history size %d, size limit %d MB, hotkey %s, skip passwords %s, open at %s",
-             win.max_items, limit.value(), win.hotkey_spec, win.skip_secrets, win.open_at)
-    changed = (win.hotkey_spec, win.hotkey_code) != old_hotkey
-    if (changed or was_active) and not start_hotkey(win) and changed:  # refused: back to the previous hotkey
-        rejected = hotkey_text(win.hotkey_spec)
-        store_hotkey(*old_hotkey)
+    log.info("Settings saved: history size %d, size limit %d MB, hotkey %s, paste without formatting %s, "
+             "skip passwords %s, open at %s", win.max_items, limit.value(), win.hotkey_spec, win.plain_spec or "none",
+             win.skip_secrets, win.open_at)
+    new = (win.hotkey_spec, win.hotkey_code), (win.plain_spec, win.plain_code)
+    failed = start_hotkey(win) if new != old or was_active else []
+    refused = [after[0] for before, after in zip(old, new) if after != before and after[0] in failed]
+    if refused:  # back to the previous one, a valid change of the other hotkey stays
+        first, second = (before if after[0] in refused else after for before, after in zip(old, new))
+        if same_keys(first[0], second[0]):  # the other one took over the previous keys
+            first, second = old
+        store_hotkeys(*first, *second)
         win.load_settings()
-        state = f"{hotkey_text(win.hotkey_spec)} stays active" if start_hotkey(win) else "no hotkey is active"
-        QMessageBox.warning(win, "Clipboard", f"The hotkey {rejected} cannot be used, {state}. "
+        start_hotkey(win)
+        QMessageBox.warning(win, "Clipboard", f"{' and '.join(map(hotkey_text, refused))} cannot be used as a hotkey, the "
+                                              f"previous setting stays.{'' if win.hotkey_off else ' No hotkey is active.'} "
                                               "Details in clipboard.log.")
     if autostart.isChecked() != autostart_on():
         try:
@@ -2413,20 +2607,21 @@ def setup_tray(app, win):
     """P10, S2, S3: tray icon with Show, Pause recording, Clear history, Quit."""
     style = app.style()
     icons = (app_icon(app), style.standardIcon(QStyle.StandardPixmap.SP_MediaPause))
-    tray = QSystemTrayIcon(icons[win.paused], app)
-    tray.setToolTip("Clipboard (paused)" if win.paused else "Clipboard")
+    tray = QSystemTrayIcon(app)
     menu = QMenu()
     menu.addAction("Show", win.show_front)
     menu.addAction("New snippet...", lambda: win.edit_snippet(None))
-    pause = menu.addAction("Pause recording")
-    pause.setCheckable(True)
-    pause.setChecked(win.paused)
+    resume = menu.addAction("Resume recording", lambda: win.set_paused(False))
+    pause = menu.addMenu("Pause recording")
+    for title, minutes in (("15 minutes", 15), ("1 hour", 60), ("Until I resume", 0)):
+        pause.addAction(title, lambda *_, minutes=minutes: win.set_paused(True, minutes))
 
-    def toggle_pause(paused):
-        win.set_paused(paused)
-        tray.setIcon(icons[paused])
-        tray.setToolTip("Clipboard (paused)" if paused else "Clipboard")
-    pause.toggled.connect(toggle_pause)
+    def show_pause():
+        resume.setVisible(win.paused)
+        tray.setIcon(icons[win.paused])
+        tray.setToolTip(f"Clipboard ({win.pause_text()})" if win.paused else "Clipboard")
+    win.pause_changed.connect(show_pause)
+    show_pause()
 
     def clear():
         if QMessageBox.question(None, "Clipboard", "Remove all unpinned entries?") == QMessageBox.StandardButton.Yes:
@@ -2673,6 +2868,100 @@ def selftest(app):
     win.capture()
     assert count("dect(label)='during pause'") == 0, "content copied during the pause must not be recorded"
 
+    # S2: the tray menu pauses for a time or until resumed; a timed pause ends by itself, also while the app is closed
+    setup_tray(app, win)
+    tray, menu = win.tray_parts
+    resume = next(a for a in menu.actions() if a.text() == "Resume recording")
+    quarter, hour, forever = next(a.menu() for a in menu.actions() if a.text() == "Pause recording").actions()
+    assert not resume.isVisible() and tray.toolTip() == "Clipboard"
+    for action, seconds in ((quarter, 900), (hour, 3600)):
+        action.trigger()
+        assert win.paused and 0 <= time.time() + seconds - win.paused_until < 5, (action.text(), win.paused_until)
+        assert resume.isVisible() and "paused until " in tray.toolTip() and win.pause_timer.isActive()
+    stored_pause = QSettings(settings_path, QSettings.Format.IniFormat)
+    assert stored_pause.value("paused_until", type=int) == win.paused_until
+    again = Window(open_db(":memory:", secret), stored_pause)
+    assert again.paused and again.paused_until == win.paused_until and again.pause_timer.isActive(), "survives a restart"
+    cb.dataChanged.disconnect(again.capture)
+    again.pause_timer.stop()
+    copy(text_md("during timed pause"))
+    win.paused_until = int(time.time()) - 1
+    win.check_pause()
+    win.capture()
+    assert not win.paused and tray.toolTip() == "Clipboard" and not win.pause_timer.isActive()
+    assert count("dect(label)='during timed pause'") == 0, "not recorded when the pause ends"
+    stored_pause.setValue("paused", True)
+    stored_pause.setValue("paused_until", int(time.time()) - 1)
+    again = Window(open_db(":memory:", secret), stored_pause)
+    cb.dataChanged.disconnect(again.capture)
+    assert not again.paused and again.list.count() == 0, "ran out while the app was closed"
+    forever.trigger()
+    assert win.paused and not win.pause_timer.isActive() and tray.toolTip() == "Clipboard (paused)"
+    resume.trigger()
+    assert not win.paused and not resume.isVisible()
+
+    # S2: content of a pause stays out later too: offered again with other formats, after a restart, not yet seen (macOS)
+    win.set_paused(True)
+    copy(text_md("late pause"))
+    win.set_paused(False)
+    copy(text_md("late pause", **{"text/html": b"<b>late pause</b>"}))
+    assert count("dect(label)='late pause'") == 0, "the same content with other formats"
+    again = Window(open_db(":memory:", secret), QSettings(settings_path, QSettings.Format.IniFormat))
+    cb.dataChanged.disconnect(again.capture)
+    assert not again.paused and again.list.count() == 0, "still on the clipboard after a restart"
+    copy(text_md("after pause"))
+    assert count("dect(label)='after pause'") == 1 and win.paused_hash == "", "something else ends it"
+    copy(text_md("late pause"))
+    assert count("dect(label)='late pause'") == 1, "copied again later: recorded"
+    cb.dataChanged.disconnect(win.capture)  # like macOS, where only the timer looks
+    copy(text_md("before polling"))
+    win.set_paused(True)
+    copy(text_md("pause polling"))
+    win.set_paused(False)
+    cb.dataChanged.connect(win.capture)
+    win.capture()
+    assert count("dect(label)='before polling'") == 1 and count("dect(label)='pause polling'") == 0
+    with db:
+        db.execute("DELETE FROM items WHERE dect(label) IN ('late pause', 'after pause', 'before polling')")
+
+    # P26: the second hotkey pastes the current clipboard as plain text, the history stays as it is
+    def plain(md, held=False):
+        copy(md)
+        before, rows = len(pasted), count()
+        if held:
+            keys_down[:] = [True]
+        win.plain_hotkey.emit()
+        QTest.qWait(80)
+        if held:
+            assert len(pasted) == before, "no Ctrl+V while the keys of the hotkey are down"
+            keys_down.clear()
+            QTest.qWait(80)
+        win.capture()
+        assert count() == rows, "nothing is recorded"
+        return pasted[before:]
+    keys_down, real_held = [], keys_held
+    globals()["keys_held"] = lambda: bool(keys_down)
+    try:
+        win.hide()  # still open from the test before
+        styled = text_md("styled")
+        styled.setHtml("<b>styled</b>")
+        assert plain(styled, held=True) == ["styled"]
+        assert not cb.mimeData().hasHtml() and not win.isVisible()
+        assert load(db, db.execute("SELECT id FROM items WHERE dect(text)='styled'").fetchone()[0]).hasHtml(), "kept as copied"
+        assert plain(text_md("pw plain", **{"x-kde-passwordManagerHint": b"secret"})) == ["pw plain"]
+        assert count("dect(text)='pw plain'") == 0 and marked_secret(cb.mimeData()), "S1: still marked"
+        win.set_paused(True)
+        assert plain(text_md("paused plain", **{"text/html": b"<i>p</i>"})) == ["paused plain"], "works in a pause"
+        win.set_paused(False)
+        win.capture()
+        assert count("dect(text)='paused plain'") == 0, "S2"
+        picture, file = QMimeData(), QMimeData()
+        picture.setImageData(QImage(4, 4, QImage.Format.Format_RGB32))
+        file.setUrls([QUrl.fromLocalFile(settings_path)])
+        assert plain(picture) == [] and cb.mimeData().hasImage() and plain(file) == [] and cb.mimeData().hasUrls()
+    finally:
+        globals()["keys_held"] = real_held
+
     # S3: clear history keeps pinned entries
     win.clear_history()
     assert count() == 1 and top() == pinned_label
@@ -2729,6 +3018,10 @@ def selftest(app):
     assert win.list.count() == 1, "the search must find the name"
     win.search.setText("named content")
     assert win.list.count() == 1, "the search must still find the content"
+    for words, found in (("content name", 1), (" CONT  my ", 1), ("name nowhere", 0), ("name %", 0), ("\\", 0)):
+        win.search.setText(words)  # P2: all words, in any order, in the name or the content
+        assert win.list.count() == found, words
+    win.search.setText("named content")
     copy(text_md("named content"))  # not the last copy (see above), so the dedupe path runs
     assert name_of() == "My name", "copying the same content again must keep the name"
     win.rename(named_id, "x" * 150)
@@ -2857,8 +3150,8 @@ def selftest(app):
                (Qt.Key.Key_5, A | Mod.KeypadModifier)]
     if not WIN:  # there the character comes from the key code, which these keys need
         refused += [(Qt.Key.Key_Left, A), (Qt.Key.Key_Dead_Acute, A), (Qt.Key.Key_Space, A)]
-    if not (MAC or WIN):
-        refused += [(V, A | Mod.ShiftModifier), (Qt.Key.Key_C, A | Mod.ShiftModifier)]
+    if not MAC:
+        refused += [(V, A | Mod.ShiftModifier)] + [(Qt.Key.Key_C, A | Mod.ShiftModifier)] * (not WIN)
     for code, mods in refused:
         field.hint.clear()
         press(field, code, mods)
@@ -2878,7 +3171,7 @@ def selftest(app):
     def fake_start(w):  # no real hotkey in the test
         started.append(w.hotkey_spec)
         w.hotkey_off = None if w.hotkey_spec in refuse else lambda: started.append("off")
-        return w.hotkey_off is not None
+        return [] if w.hotkey_off else [w.hotkey_spec]
 
     def in_dialog(finish, key=None):
         dialog = app.activeModalWidget()
@@ -2914,6 +3207,65 @@ def selftest(app):
             assert started == ["off"] + want and win.hotkey_spec == want[-1], (started, win.hotkey_spec)
             assert win.settings.value("hotkey") == (want[-1] if finish == "accept" else before)
         assert win.hotkey_code == MAC_KEY_V, "the default has its own key code"
+
+        # P26: the second field: none at first, never the same as the first one, can be removed
+        def second_field(remove=False):
+            dialog = app.activeModalWidget()
+            first, second = dialog.findChildren(HotkeyEdit)
+            if remove:
+                next(b for b in dialog.findChildren(QPushButton) if b.text() == "Remove").click()
+            else:
+                assert second.spec == "" and second.text() == "" and second.placeholderText() == "None"
+                first.set(new, 40)
+                second.start()
+                press(second, Qt.Key.Key_K, Alt | A)
+                assert second.recording and "already" in second.hint.text(), "both hotkeys the same"
+                press(second, Qt.Key.Key_P, Alt | A)
+                first.start()
+                press(first, Qt.Key.Key_P, Alt | A)
+                assert first.recording and first.spec == new, "nor the first like the second"
+                first.set(HOTKEY, MAC_KEY_V)
+            dialog.accept()
+        for remove, want in ((False, f"{ctrl}+<alt>+p"), (True, "")):
+            QTimer.singleShot(100, lambda: second_field(remove))
+            settings_dialog(win)
+            assert win.plain_spec == want and win.settings.value("plain_hotkey") == want and win.hotkey_spec == HOTKEY
+
+        # P26: a refused hotkey goes back alone, a valid change of the other one stays; an old broken one blocks nothing
+        x, y, bad = (f"{ctrl}+<alt>+{letter}" for letter in "xyz")
+        warned = []
+
+        def fake_two(w):
+            failed = [spec for spec in (w.hotkey_spec, w.plain_spec) if spec == bad]
+            w.hotkey_off = lambda: None
+            return failed
+
+        def both_fields(first, second):
+            dialog = app.activeModalWidget()
+            for edit, spec in zip(dialog.findChildren(HotkeyEdit), (first, second)):
+                edit.set(spec, 40)
+            real_warning, QMessageBox.warning = QMessageBox.warning, lambda *args: warned.append(args[2])
+            QTimer.singleShot(0, lambda: setattr(QMessageBox, "warning", real_warning))
+            dialog.accept()
+        globals()["start_hotkey"] = fake_two
+        for old, typed, want, named in (((x, ""), (y, bad), (y, ""), [bad]), ((x, bad), (y, bad), (y, bad), []),
+                                        ((x, y), (bad, x), (x, y), [bad]), ((x, y), (bad, bad), (x, y), [bad])):
+            win.settings.setValue("hotkey", old[0])
+            win.settings.setValue("plain_hotkey", old[1])
+            win.settings.setValue("hotkey_keycode", 40)
+            win.settings.setValue("plain_hotkey_keycode", 40)
+            win.load_settings()
+            warned.clear()
+            QTimer.singleShot(100, lambda: both_fields(*typed))
+            settings_dialog(win)
+            assert (win.hotkey_spec, win.plain_spec) == want, (old, typed, win.hotkey_spec, win.plain_spec)
+            assert len(warned) == len(named) and all(hotkey_text(spec) in warned[0] for spec in named), warned
+        for name in ("hotkey", "plain_hotkey", "hotkey_keycode", "plain_hotkey_keycode"):
+            win.settings.remove(name)
+        win.load_settings()
+        field = HotkeyEdit("", 0, QLabel(), other=HotkeyEdit("<shift>+<ctrl>+K", 40, QLabel()))
+        field.take("<ctrl>+<shift>+k", 40)
+        assert field.spec == "" and "already" in field.hint.text(), "the same keys in another order"
     finally:
         globals()["start_hotkey"], win.hotkey_off = real_start, None
 
@@ -3035,6 +3387,14 @@ def selftest(app):
     assert cb.text() in (before, stamped()), "placeholders filled in (either side of a minute change)"
     assert load(db, stamp).text() == "On {date} at {time}: {clipboard} {other}", "the snippet is unchanged"
     assert fill_placeholders("{clipboard}", "{date}") == "{date}" and fill_placeholders("a{clipboard}b", "") == "ab"
+    today = datetime.date.today()
+    day = lambda days, form: (today + datetime.timedelta(days=days)).strftime(form)
+    for text, days, form in (("{date+14}", 14, "%Y-%m-%d"), ("{date-1}", -1, "%Y-%m-%d"), ("{date+400:MM/YY}", 400, "%m/%y"),
+                             ("{date:DD.MM.YYYY}", 0, "%d.%m.%Y"), ("{date+14:YYYYMMDD}", 14, "%Y%m%d")):
+        assert fill_placeholders(text, "") == day(days, form) or today != datetime.date.today(), text
+    for text in ("{date:DD. MMMM YYYY}", "{date:DDDD}", "{date:YYYYYY}", "{date:YYY}", "{date:}", "{date:DD. MMM}",
+ "{date:hh}", "{date:-}", "{date14}", "{date+}", "{date+1w}", "{time+1}"):
+        assert fill_placeholders(text, "") == text, "no placeholder, stays as typed"
     copy(text_md("pw in stamp", **{"x-kde-passwordManagerHint": b"secret"}))  # S1 must hold for {clipboard}
     win.paste(win.find(stamp))
     app.processEvents()
@@ -3519,6 +3879,19 @@ def selftest(app):
     assert settle() == "done" and edits[-1] == "Jo/clip", "the fields come before editing"
     assert load(db, short).text() == "{input:Name}/{clipboard}", "the snippet is unchanged"
 
+    def choose(row):
+        box, field = (app.activeModalWidget().findChild(kind) for kind in (QComboBox, QLineEdit))
+        chosen.append((box.accessibleName(), [box.itemText(n) for n in range(box.count())], box.currentText()))
+        assert not box.isEditable() and field.text() == "24/7", "a slash is no choice"
+        box.setCurrentIndex(row)
+        app.activeModalWidget().accept()
+    chosen = []
+    for row, want in ((0, "Dear Mr X, 24/7"), (1, "Dear Ms X, 24/7")):
+        QTimer.singleShot(100, lambda: choose(row))
+        fields = input_dialog(win, input_fields(["Dear {input:Title=Mr| Ms |Mr} X, {input:Hours=24/7}"]))
+        assert fill_placeholders("Dear {input:Title=Mr| Ms |Mr} X, {input:Hours=24/7}", "", fields) == want
+    assert chosen == [("Title", ["Mr", "Ms"], "Mr")] * 2, chosen
+
     # P25: exported snippets come back with the same name and text, an import only adds
     samples = [("Reply: a/b?", "Line 1\r\n\u00fc\u00df\u00a0{date} {input:X=1}\n"), ("100% %41 sure", "x1"), (".hidden", "x2"), ("con", "x3"),
                ("same", "x4"), ("Same", "x5"), ("same (2)", "x6"), ("", "No name:\nmore"), ("\u20ac" * 100, "x7")]
@@ -3763,12 +4136,12 @@ def selftest(app):
     if MAC:
         assert type(mac_permission()) is bool
         for spec, code in (("<ctrl>+<alt>+k", 40), (HOTKEY, MAC_KEY_V)):  # another one, then the default again
-            win.hotkey_spec, win.hotkey_code = spec, code
-            hotkey_mac(win)
-            assert win.hotkey_off() == 0, "switching the hotkey off must work"
-        hotkey_mac(win)
-        popups, real_popup = [], win.popup
+            hotkey_mac(win, [(spec, code, win.hotkey), ("<ctrl>+<alt>+p", 35, win.plain_hotkey)])
+            assert win.hotkey_off() == 0, "switching the hotkeys off must work"
+        hotkey_mac(win, [(HOTKEY, MAC_KEY_V, win.hotkey), ("<ctrl>+<alt>+p", 35, win.plain_hotkey)])
+        popups, real_popup, real_plain = [], win.popup, win.paste_plain
         win.popup = lambda: (popups.append(1), real_popup())
+        win.paste_plain = lambda: popups.append(2)
         import ctypes
         carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
         carbon.GetApplicationEventTarget.restype = ctypes.c_void_p
@@ -3781,7 +4154,13 @@ def selftest(app):
         assert carbon.SendEventToEventTarget(event, carbon.GetApplicationEventTarget()) == 0
         QTest.qWait(100)
         assert win.isVisible() and popups == [1], "the hotkey opens the picker, once"
-        win.popup = real_popup
+        carbon.SetEventParameter.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_ulong, ctypes.c_void_p]
+        which = (ctypes.c_uint32 * 2)(0x436C6970, 2)  # P26: the event names the hotkey that was pressed
+        assert carbon.SetEventParameter(event, 0x2D2D2D2D, 0x686B6964, 8, which) == 0
+        assert carbon.SendEventToEventTarget(event, carbon.GetApplicationEventTarget()) == 0
+        QTest.qWait(100)
+        assert popups == [1, 2], "the second hotkey pastes without formatting"
+        win.popup, win.paste_plain = real_popup, real_plain
         stop_hotkey(win)
 
     # O9: the window follows the permission and switches direct paste on and off; it can be switched off at start
@@ -3845,7 +4224,19 @@ def selftest(app):
     win.load_settings()
     assert win.max_items == MAX_ITEMS
     win.hotkey_spec = "v"
-    assert not start_hotkey(win), "a hotkey without modifier must be rejected"
+    assert start_hotkey(win) == ["v"], "a hotkey without modifier must be rejected"
+    # P26: one hotkey that does not work leaves the other one alone
+    setup, tried = "hotkey_mac" if MAC else "hotkey_pynput", []
+    real_setup = globals()[setup]
+    globals()[setup] = lambda w, hotkeys: tried.append([spec for spec, _, _ in hotkeys])
+    try:
+        for win.hotkey_spec, win.plain_spec, failed in (("<f1>", "<f2>", []), ("v", "<f2>", ["v"]), ("<f1>", "p", ["p"]),
+                                                        ("v", "p", ["v", "p"]),
+                                                        ("<shift>+<f1>", "<F1>+<shift>", ["<F1>+<shift>"])):
+            assert start_hotkey(win) == failed, (win.hotkey_spec, win.plain_spec)
+        assert tried == [["<f1>", "<f2>"], ["<f2>"], ["<f1>"], ["<shift>+<f1>"]], tried
+    finally:
+        globals()[setup], win.plain_spec, win.send_paste = real_setup, "", None
 
     # O3: a second start finds the first one and makes it show its window
     # full path (Windows: own pipe name): a private socket, no clash with a running app
@@ -3909,7 +4300,7 @@ def main():
 
     win = Window(None, QSettings(os.path.join(data_dir, "settings.ini"), QSettings.Format.IniFormat), db_path)
     if win.paused:
-        log.info("Recording is paused (tray menu: Pause recording)")
+        log.info("Recording is %s (tray menu: Resume recording)", win.pause_text())
     win.db_arg = args.db
     server = listen(instance, win.show_front)
     start_hotkey(win)

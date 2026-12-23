@@ -1,9 +1,9 @@
 # Clipboard
 
 Clipboard history with a global hotkey for Linux (X11), macOS and Windows 11.
-Version 1.7.0 (encrypted history, snippets with placeholders, input fields,
-export and import, filter tabs, paste several entries, undo delete, edit and paste, paste
-transformed, text recognition in images; see `REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The macOS
+Version 1.8.0 (encrypted history, snippets with placeholders, input fields,
+choice lists, export and import, filter tabs, paste several entries, undo delete, edit and paste, paste
+transformed, paste without formatting by hotkey, timed pause, text recognition in images; see `REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The macOS
 and Windows packages are built by the release workflow; on a real Windows 11 PC
 only the basic functions (start, copy, hotkey, paste) are tested so far.
 
@@ -32,7 +32,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_1.7.0_all.deb
+sudo apt install ./clipboard_1.8.0_all.deb
 ```
 
 apt also installs the recommended `tesseract-ocr` with German and English data
@@ -272,7 +272,8 @@ on All.
 | Key / action                          | Effect                                                     |
 |---------------------------------------|------------------------------------------------------------|
 | Super+V (Linux), Cmd+Shift+V (macOS), Win+Alt+V (Windows), or the hotkey set in the settings dialog | Opens the picker at the mouse pointer (or its last position, see Settings dialog) with an empty search. |
-| Typing                                | Filters the list by text and by name.                      |
+| The hotkey "paste without formatting" (none by default) | Pastes what is on the clipboard now as plain text, without opening the picker (see Paste without formatting). |
+| Typing                                | Filters the list by text and by name. Several words: all must occur, in any order, e.g. `invoice smith`. There is no search for an exact phrase. |
 | ✕ in the search field                 | Empties the search: full list, top entry selected. Shown only while there is text. |
 | Up / Down / Page Up / Page Down       | Selects an entry (also while typing in the search).       |
 | Ctrl+click (Cmd+click on macOS), Shift+click, Shift+Up / Down | Selects several entries (see Paste several entries). |
@@ -304,6 +305,23 @@ A name only changes how the entry is shown; pasting always uses the copied
 content. Leaving the name field (arrow keys, Tab, a click elsewhere) also saves
 the name; only Esc discards it. Copying the same content again keeps the name. A name does not protect
 the entry from being removed when the history is full; pin it for that.
+
+### Paste without formatting
+
+A second hotkey pastes the current clipboard as plain text straight into the
+active application. It is off until you record a key for it in *Settings... >
+Hotkey: paste without formatting*.
+
+- Afterwards only the plain text is on the clipboard; the entry in the history
+  keeps its formatting.
+- It also works while recording is paused. Passwords marked by a password
+  manager are pasted too, but not recorded.
+- With an image or copied files on the clipboard nothing happens.
+- The paste is sent once you release the keys of the hotkey. If you hold them
+  for more than 3 seconds, nothing is pasted; the plain text stays on the
+  clipboard.
+- On macOS it needs the permission for direct paste; without it, press Cmd+V
+  yourself.
 
 ### Paste several entries
 
@@ -431,6 +449,10 @@ stores it, Esc cancels. An empty text is refused with a message.
   the clipboard, empty if there is none). Other text in braces stays as typed.
   The preview shows the snippet with its placeholders; Edit and paste shows
   them filled in. The pasted text becomes a new history entry like any copy.
+- Dates can be shifted by days and formatted with `DD`, `MM`, `YYYY` and `YY`:
+  `{date+14}` (in 14 days), `{date-1}` (yesterday), `{date:DD.MM.YYYY}` (e.g.
+  19.12.2026), `{date+14:DD.MM.YYYY}`. Weeks, months and names of days or months
+  are not supported; a format with other letters stays as typed.
 - Input fields: `{input:Name}` asks for a value when the snippet is pasted,
   `{input:Name=Default}` suggests one. Example:
   `Dear {input:Name}, your ticket {input:Ticket=none} is done.` One dialog shows
@@ -438,6 +460,9 @@ stores it, Esc cancels. An empty text is refused with a message.
   several selected snippets. Enter pastes, Esc cancels and pastes nothing.
   Fields may stay empty, have one line, and are not remembered. A default cannot
   contain braces. What you type is inserted as it is, even `{date}`.
+- Choice lists: `{input:Title=Mr|Ms}` offers the values between the `|` as a
+  list, the first one is preselected. Other values cannot be typed. A default
+  with `|` in it from an older version now becomes such a list.
 - Not supported: abbreviations that expand while typing, a cursor
   placeholder, formatted text or images in a snippet.
 
@@ -480,6 +505,7 @@ Use this to move snippets to another computer or to keep a copy.
 | History size          | Unpinned entries kept, 100 to 500. Applies with the next copy.       |
 | Size limit per entry  | 1 to 200 MB, all formats of an entry together. Applies at once.      |
 | Hotkey                | Click the field and press the keys; the first usable combination counts, Esc keeps the old one. **Reset to default** brings the standard hotkey back. Applies with **OK** (see Changing the hotkey). |
+| Hotkey: paste without formatting | Recorded the same way, none by default. **Remove** switches it off (see Paste without formatting). |
 | Start at login        | Creates or removes the autostart entry (see Usage).                  |
 | Skip passwords from password managers | On by default: content that KeePassXC, 1Password and others mark as secret is not recorded (log line without content). |
 | Open at               | **mouse pointer** (default) or **last position**: the picker opens where it was last closed, with its size. If that spot is on no screen any more (monitor removed), it is moved back onto a screen, or opens at the mouse pointer. |
@@ -491,9 +517,13 @@ Use this to move snippets to another computer or to keep a copy.
   or Cmd), with or without Shift. F1 to F12 also work alone or with Shift.
 - Refused, with the reason below the field: Ctrl/Cmd+C, X and V, on Linux also
   Ctrl+Shift+C and Ctrl+Shift+V, because Clipboard sends the paste keys itself;
-  the number pad, Space, arrows and other special keys; dead keys such as `^`.
-- The current hotkey pauses while the dialog is open. If the system refuses the
-  new one, a message appears and the old one stays active.
+  on Windows also Ctrl+Shift+V, because many programs paste with it themselves
+  and the text would arrive twice; the number pad, Space, arrows and other
+  special keys; dead keys such as `^`.
+- The two hotkeys must differ.
+- The current hotkeys pause while the dialog is open. If the system refuses a
+  new one, a message names it and its previous setting stays; a change to the
+  other hotkey still applies.
 - Combinations the desktop or another program takes for itself may never reach
   the field, or trigger both. Clipboard does not check for that.
 - Only the exact combination counts: with F4 as the hotkey, Alt+F4 does not open
@@ -506,7 +536,8 @@ Use this to move snippets to another computer or to keep a copy.
 |------------------|--------------------------------------------------------------------------|
 | Show             | Opens the window.                                                        |
 | New snippet...   | Opens the snippet dialog (see Snippets).                                 |
-| Pause recording  | Stops recording until switched off again, also across restarts. The tray icon shows a pause symbol. |
+| Resume recording | Shown only during a pause: ends it.                                      |
+| Pause recording  | Stops recording for **15 minutes**, **1 hour** or **Until I resume**, also across restarts. The tray icon shows a pause symbol, its tooltip the end time. What you copy during the pause is not recorded, also not when it ends. The last content copied in a pause stays out until you have copied something else. A timed pause may end up to a second late. |
 | Clear history    | After one confirmation, removes all entries except the pinned ones.      |
 | Settings...      | Opens the settings dialog (see above).                                   |
 | Permissions...   | macOS only: shows whether direct paste is allowed, with a button to the settings page. |
@@ -537,10 +568,14 @@ only, never the content) and the number of exported and imported snippets. It ro
 | Key            | Meaning                                                    |
 |----------------|------------------------------------------------------------|
 | `paused`       | `true` while recording is paused.                          |
+| `paused_until` | End of a timed pause (seconds since 1970); 0 or missing: until resumed. |
+| `paused_hash`  | Keyed hash of the last content copied in a pause, so that it is not recorded later. Never the content. |
 | `history_size` | Unpinned entries kept, 100 to 500, default 500.            |
 | `max_entry_mb` | Size limit per entry in MB, 1 to 200, default 20.          |
 | `hotkey`       | pynput syntax, default `<cmd>+v` (Linux), `<cmd>+<alt>+v` (Windows) or `<cmd>+<shift>+v` (macOS). |
 | `hotkey_keycode` | macOS only: key code of the hotkey, stored together with `hotkey`; without it the default applies. |
+| `plain_hotkey` | Hotkey "paste without formatting", same syntax; empty or missing: none. |
+| `plain_hotkey_keycode` | macOS only: its key code; without it this hotkey is off. |
 | `skip_secrets` | `true` (default) skips content marked as secret.           |
 | `open_at`      | `mouse` (default) or `last`.                               |
 | `geometry`     | Last position and size of the picker (with `open_at=last`). |
@@ -664,8 +699,8 @@ the self-test; if that fails, the real recognition test is skipped. The tag must
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v1.7.0
-git push origin v1.7.0
+git tag v1.8.0
+git push origin v1.8.0
 ```
 
 Watch the run under **Actions** on GitHub. The scripts also work locally and
