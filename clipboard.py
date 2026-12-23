@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS, Windows 11).
 
-Version: 1.6.0
+Version: 1.7.0
 Changelog:
+  1.7.0  2026-12-23  Export and import of snippets as text files (P25): "Export snippets..." in the context menu, "Export
+                     all..." and "Import..." in the settings. One .txt per snippet, the file name is the name; an
+                     import only adds. Fix: a new snippet no longer pushes the oldest entry out of a full history.
   1.6.0  2026-12-23  Several entries at once: Ctrl/Cmd+click, Shift+click and Shift+Up/Down mark them, Enter pastes them
                      in the order of selection, one per line; files become one file list (P22). Ctrl/Cmd+Z brings
                      deleted entries back until the picker closes, from memory only (P23). Snippets ask for
@@ -118,6 +121,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 
 import keyring
 from cryptography.exceptions import InvalidTag
@@ -133,7 +137,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabBar, QToolButton,
                              QVBoxLayout, QWidget)
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -169,6 +173,10 @@ ITEM_COLUMNS = "id, ts, hash, text, thumb, label, pinned, name, snippet"  # P23:
 NOT_TOGETHER = "Images cannot be pasted together with other entries, nor files together with text."  # P22
 # P15, P24: what a snippet may contain, e.g. {date} or {input:Name=Default}
 PLACEHOLDER = re.compile(r"\{(?:(date|time|clipboard)|input:[ \t]*([^{}=\s][^{}=\r\n]*)(?:=([^{}\r\n]*))?)\}")
+# P25: what a file name must not contain on any of the systems, written as %XX: forbidden characters, a % that looks like
+# such a code, a leading dot (hidden file) and the first letter of a Windows device name
+NOT_IN_FILE_NAMES = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]|%(?=[0-7][0-9A-F])|^\.|'
+                               r'^(?=(?:con|prn|aux|nul|(?:com|lpt)[0-9¹²³]) *(?:\.|$)).', re.IGNORECASE)
 # P16: filter tabs of the picker and their SQL condition (Pinned includes snippets, Images includes text+image)
 FILTERS = (("All", "1"), ("Pinned", "(pinned=1 OR snippet=1)"), ("Snippets", "snippet=1"), ("Images", "thumb IS NOT NULL"))
 # P7: window classes (lower case) of Linux terminals that paste with Ctrl+Shift+V. Not xterm, urxvt and st: they do not
@@ -483,7 +491,8 @@ def save_snippet(db, text, name, item_id=None, max_bytes=MAX_ENTRY_BYTES):
     row = db.execute("SELECT id FROM items WHERE hash=mac(?)", (digest,)).fetchone()
     if item_id is None:
         if row is None:
-            save(db, md, max_bytes=max_bytes)
+            # One more than the history holds: the snippet does not count, but is only marked as one below
+            save(db, md, max_items=MAX_ITEMS + 1, max_bytes=max_bytes)
             row = db.execute("SELECT id FROM items WHERE hash=mac(?)", (digest,)).fetchone()
             if row is None:
                 raise ValueError(f"The text is larger than the size limit of {max_bytes // (1024 * 1024)} MB.")
@@ -502,6 +511,71 @@ def save_snippet(db, text, name, item_id=None, max_bytes=MAX_ENTRY_BYTES):
             raise ValueError("The entry no longer exists.")  # unpinned and trimmed away while the dialog was open
         db.execute("DELETE FROM formats WHERE item_id=?", (item_id,))  # e.g. HTML of the old text
     return item_id
+
+
+def file_stem(name):
+    """P25: a snippet name as file name without ".txt"; import_snippets() turns the %XX back."""
+    name = name.encode("utf-8", "replace").decode()  # half an emoji
+    while True:
+        stem = NOT_IN_FILE_NAMES.sub(lambda m: f"%{ord(m[0]):02X}", name)
+        if len(stem.encode()) <= 240:  # file systems allow 255 bytes, the rest is for " (2).txt"
+            return stem
+        name = name[:-1]
+
+
+def export_snippets(db, parent, ids=None):
+    """P25: writes the snippets (of `ids`, else all) as text files into a new folder in `parent`. Returns the folder,
+    the number of files and the number of snippets that could not be decrypted. Raises OSError."""
+    folder = os.path.join(parent, time.strftime("Clipboard-Snippets-%Y-%m-%d-%H%M%S"))
+    os.mkdir(folder)
+    used, unreadable = set(), 0
+    # Windows and macOS do not tell upper from lower case, macOS not even one-character from two-character accents
+    same_file = lambda stem: unicodedata.normalize("NFD", stem).casefold()
+    for item_id, name, text in db.execute("SELECT id, dect(name), dect(text) FROM items WHERE snippet=1 ORDER BY id"):
+        if ids is not None and item_id not in ids:
+            continue
+        if text is None:
+            unreadable += 1
+            continue
+        stem = unique = file_stem(name or " ".join(text.split())[:50].rstrip())
+        number = 1
+        while same_file(unique) in used:
+            number += 1
+            unique = f"{stem} ({number})"
+        used.add(same_file(unique))
+        with open(os.path.join(folder, unique + ".txt"), "xb") as f:
+            f.write(text.encode())
+    return folder, len(used), unreadable
+
+
+def import_snippets(db, paths, max_bytes=MAX_ENTRY_BYTES):
+    """P25: adds text files as snippets, never changes one. Returns the number of new ones, the number of texts that
+    already were snippets and the skipped files as (file name, reason)."""
+    added, known, skipped = 0, 0, []
+    for path in paths:
+        base = os.path.basename(path)
+        try:
+            if os.path.getsize(path) > max_bytes:  # before reading it
+                raise ValueError(f"The text is larger than the size limit of {max_bytes // (1024 * 1024)} MB.")
+            with open(path, "rb") as f:
+                text = f.read().decode("utf-8-sig")  # -sig: without the mark some editors put in front
+            md = QMimeData()
+            md.setText(text)
+            digest = (save(db, md, store=False) or "").partition("|")[0]  # empty text: refused by save_snippet()
+            row = db.execute("SELECT snippet, name IS NOT NULL FROM items WHERE hash=mac(?)", (digest,)).fetchone()
+            if row and row[0]:
+                known += 1
+                continue
+            name = re.sub(r"%([0-7][0-9A-F])", lambda m: chr(int(m[1], 16)), re.sub(r"(?i)\.txt$", "", base))
+            save_snippet(db, text, "" if row and row[1] else name, max_bytes=max_bytes)
+            added += 1
+        except UnicodeDecodeError:
+            skipped.append((base, "This is not a UTF-8 text file."))
+        except OSError as e:
+            skipped.append((base, f"The file cannot be read: {e.strerror}."))
+        except (ValueError, sqlite3.Error) as e:  # e.g. disk full: the message must still tell what was imported
+            skipped.append((base, str(e)))
+    return added, known, skipped
 
 
 def input_fields(texts):
@@ -1171,6 +1245,10 @@ class Window(QWidget):
         if self.info[item_id][2]:
             actions[menu.addAction("Edit snippet...")] = self.edit_snippet
         actions[menu.addAction("New snippet...\t" + native("Ctrl+N"))] = lambda it: self.edit_snippet(None)
+        export = menu.addAction("Export snippets...")  # P25
+        snippets = [i for i in ids if self.info[i][2]]
+        export.setEnabled(bool(snippets))
+        actions[export] = lambda it: self.export_dialog(self, snippets)
         actions[menu.addAction("Delete")] = self.delete
         undo = menu.addAction("Undo delete\t" + native("Ctrl+Z"))  # P23
         undo.setEnabled(bool(self.deleted))
@@ -1268,12 +1346,56 @@ class Window(QWidget):
             self.db.executemany("UPDATE items SET pinned=? WHERE id=?", [(pin, i) for i in ids])
         self.refresh(select=ids)
 
-    def edit_snippet(self, item):
-        """P13: dialog for a new snippet (item None) or for editing the snippet `item`."""
+    def still_locked(self, parent):
+        """S6: True, with a message, if the history is not available: a snippet would only land in the stand-in list."""
         if self.locked:  # the keyring may be open by now, as in popup()
             self.unlock()
-        if self.locked:  # it would only land in the stand-in list and be lost
-            QMessageBox.warning(self, "Clipboard", self.notice)
+        if self.locked:
+            QMessageBox.warning(parent, "Clipboard", self.notice)
+        return self.locked
+
+    def export_dialog(self, parent, ids=None):
+        """P25: asks for a folder and exports the snippets (of `ids`, else all) into a new folder in it."""
+        if self.still_locked(parent):
+            return
+        if not self.db.execute("SELECT count(*) FROM items WHERE snippet=1").fetchone()[0]:
+            show_message(parent, "There are no snippets to export.")
+            return
+        documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+        target = QFileDialog.getExistingDirectory(parent, "Export snippets to a folder (not encrypted)", documents)
+        if not target:
+            return
+        try:
+            folder, written, unreadable = export_snippets(self.db, target, ids)
+        except OSError as e:
+            log.error("Exporting snippets failed: %s", e.strerror)  # O4: str(e) contains the path
+            show_message(parent, f"The export failed and is not complete: {e.strerror}.", QMessageBox.Icon.Warning)
+            return
+        log.info("Snippets exported: %d, unreadable: %d", written, unreadable)
+        show_message(parent, f"{written} exported to\n{QDir.toNativeSeparators(folder)}\n\nThe files are not encrypted."
+                     + (f"\n{unreadable} could not be decrypted and are missing." if unreadable else ""))
+
+    def import_dialog(self, parent):
+        """P25: asks for text files and adds them as snippets."""
+        if self.still_locked(parent):
+            return
+        documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+        paths, _ = QFileDialog.getOpenFileNames(parent, "Import snippets", documents, "Text files (*.txt)")
+        if not paths:
+            return
+        added, known, skipped = import_snippets(self.db, paths, self.max_bytes)
+        log.info("Snippets imported: %d, already there: %d, skipped: %d", added, known, len(skipped))  # O4: no names
+        self.refresh()
+        lines = [f"{name}: {reason}" for name, reason in skipped]
+        details = "\n".join(lines) if len(lines) > 10 else ""  # scrolls, a long message would not fit the screen
+        if details:
+            lines[10:] = [f"... and {len(lines) - 10} more"]
+        show_message(parent, "\n".join([f"{added} imported, {known} already there, {len(skipped)} skipped.", "", *lines]).strip(),
+                     details=details)
+
+    def edit_snippet(self, item):
+        """P13: dialog for a new snippet (item None) or for editing the snippet `item`."""
+        if self.still_locked(self):
             return
         item_id = item.data(ID) if item is not None else None
         saved = snippet_dialog(self, item_id)
@@ -2023,6 +2145,14 @@ def set_autostart(on, path=None, db=None):
     log.info("Autostart on: %s", path)
 
 
+def show_message(parent, text, icon=QMessageBox.Icon.Information, details=""):
+    """A message with file names or paths in it, which must not be read as HTML; `details` go behind a button."""
+    box = QMessageBox(icon, "Clipboard", text, parent=parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setDetailedText(details)
+    box.exec()
+
+
 def snippet_dialog(win, item_id=None):
     """P13: name and text of a new snippet (item_id None) or of an existing one. Returns the saved id or None.
     A refused text (empty, too large, already another entry) shows the reason and keeps the dialog open."""
@@ -2147,6 +2277,12 @@ def settings_dialog(win):
     form.addRow("Start at login", autostart)
     form.addRow("Skip passwords from password managers", secrets)
     form.addRow("Open at", open_at)
+    snippets_row = QHBoxLayout()  # P25: both act at once, whether the dialog ends with OK or Cancel
+    for title, work in (("Export all...", win.export_dialog), ("Import...", win.import_dialog)):
+        button = QPushButton(title, autoDefault=False)
+        button.clicked.connect(lambda _, work=work: work(dialog))
+        snippets_row.addWidget(button)
+    form.addRow("Snippets", snippets_row)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
@@ -3330,6 +3466,146 @@ def selftest(app):
     key(Qt.Key.Key_E, Ctrl)
     assert settle() == "done" and edits[-1] == "Jo/clip", "the fields come before editing"
     assert load(db, short).text() == "{input:Name}/{clipboard}", "the snippet is unchanged"
+
+    # P25: exported snippets come back with the same name and text, an import only adds
+    samples = [("Reply: a/b?", "Line 1\r\n\u00fc\u00df\u00a0{date} {input:X=1}\n"), ("100% %41 sure", "x1"), (".hidden", "x2"), ("con", "x3"),
+               ("same", "x4"), ("Same", "x5"), ("same (2)", "x6"), ("", "No name:\nmore"), ("\u20ac" * 100, "x7")]
+    made = [save_snippet(db, text, name) for name, text in samples]
+    outbox = os.path.join(tmp.name, "outbox")
+    os.mkdir(outbox)
+    folder, written, unreadable = export_snippets(db, outbox, made)
+    files = sorted(os.listdir(folder))
+    assert (written, unreadable) == (len(samples), 0) and files == sorted([
+        "Reply%3A a%2Fb%3F.txt", "100% %2541 sure.txt", "%2Ehidden.txt", "%63on.txt", "same.txt", "Same (2).txt",
+        "same (2) (2).txt", "No name%3A more.txt", "\u20ac" * 80 + ".txt"]), files
+    with open(os.path.join(folder, files[files.index("Reply%3A a%2Fb%3F.txt")]), "rb") as f:
+        assert f.read() == samples[0][1].encode(), "only the text, byte by byte"
+    paths = [os.path.join(folder, name) for name in files]
+    assert import_snippets(db, paths) == (0, len(samples), []), "all are there already"
+    assert count("dect(name)='Same'") == 1, "a snippet keeps its name"
+    drop = lambda: db.executemany("DELETE FROM items WHERE id=?", [(i,) for i in made])
+    with db:
+        drop()
+    assert import_snippets(db, paths) == (len(samples), 0, [])
+    back = {text: (i, name) for i, name, text in db.execute("SELECT id, dect(name), dect(text) FROM items WHERE snippet=1")}
+    made = [back[text][0] for _, text in samples]
+    renamed = {"x5": "Same (2)", "x6": "same (2) (2)", "No name:\nmore": "No name: more", "x7": "\u20ac" * 80}
+    assert [back[text][1] for _, text in samples] == [renamed.get(text, name) for name, text in samples], back
+
+    def text_file(name, data):
+        with open(os.path.join(tmp.name, name), "wb") as f:
+            f.write(data)
+        return f.name
+    copy(text_md("named entry", **{"text/html": b"<b>x</b>"}))
+    win.rename(newest(), "Own name")
+    copy(text_md("plain entry"))
+    inbox = [text_file("n1.txt", b"named entry"), text_file("n2.TXT", b"\xef\xbb\xbfplain entry"), text_file("same.txt", b"other"),
+             text_file("empty.txt", b" \n"), text_file("latin.txt", b"\xfc"), text_file("big.txt", b"x" * 101),
+             os.path.join(tmp.name, "gone.txt")]
+    added, known, skipped = import_snippets(db, inbox, 100)
+    assert (added, known, [name for name, _ in skipped]) == (3, 0, ["empty.txt", "latin.txt", "big.txt", "gone.txt"]), skipped
+    assert all(tmp.name not in reason for _, reason in skipped)
+    got = dict(db.execute("SELECT dect(text), dect(name) FROM items WHERE snippet=1 AND pinned=1"))
+    assert (got["named entry"], got["plain entry"], got["other"], got["x4"]) == ("Own name", "n2", "same", "same")
+    assert count("dect(text)='named entry'") == 1 and count("dect(name)='same'") == 2
+    made += [i for i, text in db.execute("SELECT id, dect(text) FROM items") if text in ("named entry", "plain entry", "other")]
+    accents = open_db(":memory:", secret)
+    for text, name in (("composed", "Caf\u00e9"), ("combined", "Cafe\u0301")):  # one file name for macOS
+        save_snippet(accents, text, name)
+    twins = os.path.join(tmp.name, "twins")
+    os.mkdir(twins)
+    real_strftime, time.strftime = time.strftime, lambda *_: "same second"
+    try:
+        folder = export_snippets(accents, twins)[0]
+        assert sorted(os.listdir(folder)) == sorted(["Caf\u00e9.txt", "Cafe\u0301 (2).txt"])
+        try:
+            export_snippets(accents, twins)
+            raise AssertionError("an existing folder must not be written to")
+        except FileExistsError:
+            pass
+    finally:
+        time.strftime = real_strftime
+    accents.execute("CREATE TRIGGER no_space BEFORE INSERT ON items BEGIN SELECT raise(ABORT, 'disk full'); END")
+    assert import_snippets(accents, inbox[:2]) == (0, 0, [("n1.txt", "disk full"), ("n2.TXT", "disk full")])
+    accents.close()
+    full = open_db(":memory:", secret)  # a full history loses nothing to a new snippet
+    with full:
+        full.executemany("INSERT INTO items(ts, hash, text) VALUES(?, ?, 'x')", [(i, str(i)) for i in range(MAX_ITEMS)])
+    assert import_snippets(full, inbox[:3])[0] == 3
+    assert full.execute("SELECT count(*) FROM items WHERE pinned=0").fetchone()[0] == MAX_ITEMS
+    full.close()
+
+    # P25: the way through the menu, the settings and the dialogs; the log gets numbers only
+    said, records = [], []
+
+    def in_file_dialog(typed):
+        dialog = app.activeModalWidget()
+        assert isinstance(dialog, QFileDialog), dialog
+        dialog.findChild(QLineEdit).setText(typed)
+        QTimer.singleShot(200, close_message)
+        box = dialog.findChild(QDialogButtonBox)  # accept() is out of reach, Qt made this dialog
+        next(b for b in box.buttons() if box.buttonRole(b) == QDialogButtonBox.ButtonRole.AcceptRole).click()
+
+    def close_message():
+        said.append(app.activeModalWidget().text())
+        app.activeModalWidget().accept()
+
+    def in_settings():
+        dialog = app.activeModalWidget()
+        button = {b.text(): b for b in dialog.findChildren(QPushButton)}
+        QTimer.singleShot(100, lambda: in_file_dialog(os.path.join(tmp.name, "all")))
+        button["Export all..."].click()
+        QTimer.singleShot(100, lambda: in_file_dialog(f'"{inbox[3]}" "{paths[0]}"'))
+        button["Import..."].click()
+        dialog.reject()
+    handler, level = logging.Handler(), log.level
+    handler.emit = lambda record: records.append(record.getMessage())
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    try:
+        show_picker()
+        copy(text_md("no snippet"))
+        plain = newest()
+        win.refresh(select=[plain, letter])
+        menu, actions = win.entry_menu(letter)
+        os.mkdir(os.path.join(tmp.name, "some"))
+        os.mkdir(os.path.join(tmp.name, "all"))
+        QTimer.singleShot(100, lambda: in_file_dialog(os.path.join(tmp.name, "some")))
+        actions[named(menu)["Export snippets..."]](win.find(letter))
+        assert said[-1].startswith("1 exported") and "not encrypted" in said[-1] and win.isVisible(), said
+        exported = lambda name: [files for _, _, files in os.walk(os.path.join(tmp.name, name))][-1]
+        assert exported("some") == ["Letter.txt"], "only the snippets of the selection"
+        win.refresh(select=[plain])
+        assert not named(win.entry_menu(plain)[0])["Export snippets..."].isEnabled()
+        QTimer.singleShot(100, in_settings)
+        settings_dialog(win)
+        assert len(exported("all")) == count("snippet=1") and said[-2].startswith(f"{len(exported('all'))} exported"), said
+        assert said[-1] == "0 imported, 1 already there, 1 skipped.\n\nempty.txt: The text is empty.", said[-1]
+        real_unlock, win.unlock, win.locked, win.notice = win.unlock, lambda: None, True, "History locked"
+        for work in (win.export_dialog, win.import_dialog):
+            QTimer.singleShot(100, close_message)
+            work(win)
+            assert said[-1] == "History locked"
+        win.unlock, win.locked, win.notice = real_unlock, False, None
+        real_export = export_snippets
+
+        def no_space(*_):
+            raise OSError(28, "No space left on device", os.path.join(tmp.name, "all"))
+        globals()["export_snippets"] = no_space
+        try:
+            QTimer.singleShot(100, lambda: in_file_dialog(os.path.join(tmp.name, "all")))
+            win.export_dialog(win)
+        finally:
+            globals()["export_snippets"] = real_export
+        assert "not complete: No space left" in said[-1] and records[-1].endswith("failed: No space left on device")
+        ours = [line for line in records if line.startswith("Snippets ")]
+        assert len(ours) == 3 and not any("Letter" in line or tmp.name in line for line in records), records
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(level)
+    with db:
+        drop()
+    win.refresh()
 
     # P1 macOS: the system accepts the hotkey without a permission, and its event opens the picker
     if MAC:

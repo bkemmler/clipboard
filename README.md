@@ -1,8 +1,8 @@
 # Clipboard
 
 Clipboard history with a global hotkey for Linux (X11), macOS and Windows 11.
-Version 1.6.0 (encrypted history, snippets with placeholders and input fields,
-filter tabs, paste several entries, undo delete, edit and paste, paste
+Version 1.7.0 (encrypted history, snippets with placeholders, input fields,
+export and import, filter tabs, paste several entries, undo delete, edit and paste, paste
 transformed, text recognition in images; see `REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The macOS
 and Windows packages are built by the release workflow; on a real Windows 11 PC
 only the basic functions (start, copy, hotkey, paste) are tested so far.
@@ -32,7 +32,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_1.6.0_all.deb
+sudo apt install ./clipboard_1.7.0_all.deb
 ```
 
 apt also installs the recommended `tesseract-ocr` with German and English data
@@ -288,7 +288,7 @@ on All.
 | F2                                    | Renames the entry in its line: Enter saves, Esc cancels. Up to 100 characters, one line. An empty name shows the start of the content again. |
 | Delete                                | Deletes the entry. In the search field only when the cursor is at the end of the text. |
 | Ctrl+Z (Cmd+Z on macOS)               | Brings deleted entries back (see Undo delete). With nothing to bring back, it undoes typing in the search field. |
-| Right click                           | Menu: Paste, Paste as plain text, Edit and paste (Recognize text and paste on images), Paste transformed, Open (links and files), Show in folder (files), Save image as (images), Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete, Undo delete. |
+| Right click                           | Menu: Paste, Paste as plain text, Edit and paste (Recognize text and paste on images), Paste transformed, Open (links and files), Show in folder (files), Save image as (images), Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Export snippets (the snippets of the selection), Delete, Undo delete. |
 | Esc                                   | Empties the search if it has text, otherwise hides the picker. |
 | Click outside                         | Hides the picker. A click on its title bar (to move it) does not. |
 
@@ -439,7 +439,33 @@ stores it, Esc cancels. An empty text is refused with a message.
   Fields may stay empty, have one line, and are not remembered. A default cannot
   contain braces. What you type is inserted as it is, even `{date}`.
 - Not supported: abbreviations that expand while typing, a cursor
-  placeholder, formatted text or images in a snippet, import and export.
+  placeholder, formatted text or images in a snippet.
+
+#### Export and import
+
+Use this to move snippets to another computer or to keep a copy.
+
+- **Export**: *Settings... > Export all...*, or mark snippets in the picker and
+  choose **Export snippets...** in the context menu (other entries in the
+  selection are left out). Choose a folder; Clipboard creates a new folder in it,
+  e.g. `Clipboard-Snippets-2026-12-23-143000`, and never overwrites anything.
+- **The exported files are not encrypted**, unlike the history. Anyone who can
+  read the folder can read the snippets.
+- Each snippet is one UTF-8 `.txt` file with exactly its text; placeholders stay
+  as they are. The file name is the name of the snippet, or the start of the text
+  if it has none. Characters that are not allowed in file names are written as a
+  code (`:` becomes `%3A`) and turned back on import. Equal names get ` (2)`,
+  ` (3)` and so on. File names over 240 bytes are shortened.
+- **Import**: *Settings... > Import...*, select one or more `.txt` files. Your own
+  text files work too; the file name becomes the name.
+- An import only adds, it never changes or replaces a snippet. A text that is a
+  snippet already is left out and keeps its name. A normal entry with the same
+  text becomes the snippet and keeps its own name if it has one. The same name
+  with another text gives a second snippet.
+- Files that are empty, over the size limit or not UTF-8 are skipped. A message
+  shows how many were imported, already there and skipped, with the reasons.
+- Both act at once, even if you close the settings with **Cancel**. An import
+  cannot be undone as a whole; delete the snippets in the picker instead.
 
 ### Settings dialog
 
@@ -453,6 +479,7 @@ stores it, Esc cancels. An empty text is refused with a message.
 | Start at login        | Creates or removes the autostart entry (see Usage).                  |
 | Skip passwords from password managers | On by default: content that KeePassXC, 1Password and others mark as secret is not recorded (log line without content). |
 | Open at               | **mouse pointer** (default) or **last position**: the picker opens where it was last closed, with its size. If that spot is on no screen any more (monitor removed), it is moved back onto a screen, or opens at the mouse pointer. |
+| Snippets              | **Export all...** and **Import...** act at once, regardless of OK or Cancel (see Export and import). |
 
 #### Changing the hotkey
 
@@ -497,8 +524,8 @@ stores it, Esc cancels. An empty text is refused with a message.
 | `settings.ini`  | same folder                    | same folder                                | same folder             |
 | `history.db.unreadable-<date>` | same folder, only after a key loss (see Encryption) | same folder | same folder |
 
-The log records start, stop, settings changes, errors and skipped content (size
-only, never the content). It rotates at 1 MB and keeps three old files
+The log records start, stop, settings changes, errors, skipped content (size
+only, never the content) and the number of exported and imported snippets. It rotates at 1 MB and keeps three old files
 (`clipboard.log.1` to `.3`).
 
 `settings.ini` keys (written by the tray menu and the settings dialog):
@@ -633,8 +660,8 @@ the self-test; if that fails, the real recognition test is skipped. The tag must
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v1.6.0
-git push origin v1.6.0
+git tag v1.7.0
+git push origin v1.7.0
 ```
 
 Watch the run under **Actions** on GitHub. The scripts also work locally and

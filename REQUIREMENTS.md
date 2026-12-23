@@ -1,7 +1,8 @@
 # Clipboard - Requirements Specification
 
-Version 2.6, 2026-12-23. Status: agreed. Implementation status as of
-Clipboard 1.6.0. New in 2.6: paste several entries together (P22, was wish W11),
+Version 2.7, 2026-12-23. Status: agreed. Implementation status as of
+Clipboard 1.7.0. New in 2.7: export and import of snippets (P25, was wish W8).
+New in 2.6: paste several entries together (P22, was wish W11),
 undo delete (P23, was wish W12), input fields in snippets (P24, was wish W13).
 New in 2.5: the settings dialog records the hotkey from the
 keyboard, on macOS too (P1, O1). New in 2.4: the macOS hotkey needs no permission, only direct
@@ -112,6 +113,7 @@ line; accepted by the author.
 | P22 | Several entries (since 2.6): Ctrl/Cmd+click selects single entries, Shift+click and Shift+Up/Down ranges, also from the search field. Enter pastes all in the order of selection, joined by one line break, as plain text; a range counts in the direction it was marked. Entries with files only are pasted as one common file list. Images, or files mixed with text: hint, nothing is pasted. Shift+Enter, Paste transformed, Edit and paste, Delete and Pin (at least one not pinned: pin all, else unpin all) apply to the whole selection; rename, open, show in folder, save image and edit snippet work with one entry only (greyed out or hint). The preview shows the joined result. A copy while the picker is open keeps the selection. The pasted text becomes a new entry. No selectable separator, no text mixed with images, no collection across several searches. | Copy A, B, C; Ctrl+click B, then A, Enter: "B", line break, "A" arrives. Mark C to A with Shift+Up from the bottom: C, B, A arrive. Select two file entries, Enter in the file manager: all files are pasted. Select a text and an image, Enter: a hint, nothing arrives. | 🟡 ⬜ ⬜ |
 | P23 | Undo delete (since 2.6): Ctrl/Cmd+Z or "Undo delete" (context menu) brings deleted entries back, several steps, the last first, with name, pin and place; entries deleted together come back together. With nothing to bring back, Ctrl/Cmd+Z undoes typing in the search field. A hint after deleting names the key. The entries are kept in memory only and only until the picker closes; S4 stays (overwritten in the file at once). Clear history is final, automatically removed entries do not come back. The same content copied again meanwhile gives no duplicate. | Delete two entries one after the other, Ctrl+Z twice: both are back in their places. Delete one, close and open the picker, Ctrl+Z: it stays gone. | 🟡 ⬜ ⬜ |
 | P24 | Input fields in snippets (since 2.6): `{input:Name}` or `{input:Name=Default}` asks for one line of text when pasting. One dialog shows all fields, the same name is asked once, also over several selected snippets. Fields may stay empty and are not remembered. Enter pastes, Esc cancels: nothing is pasted, the picker stays open. With Edit and paste the fields come before editing. Inputs are inserted literally; defaults cannot contain braces. No multi-line fields, no choice lists. | Create the snippet "Dear {input:Name}, {input:Topic=offer}. {input:Name}", paste it, type a name: it arrives in both places, with "offer". Again with Esc: nothing arrives, the picker is still open. | 🟡 ⬜ ⬜ |
+| P25 | Export and import of snippets (since 2.7). Export: "Export snippets..." in the context menu for the snippets of the selection (greyed out without one), "Export all..." in the settings dialog. The user chooses a folder, a new subfolder with date and time is created, nothing is overwritten. One UTF-8 `.txt` file per snippet with exactly its text; the file name is the name (without one: the start of the text), forbidden characters as `%XX`, equal names with ` (2)`. The files are not encrypted; the dialog, the message and the README say so. Import: "Import..." in the settings dialog, one or more `.txt` files. It only adds: a text that is a snippet already is left out, a normal entry with the same text becomes the snippet and keeps its own name, the same name with another text gives a second snippet. Empty, too large and non-UTF-8 files are skipped; a message shows the counts and reasons. Both act at once, regardless of OK or Cancel. The log gets counts only. No other formats or programs, no overwriting or sync, no normal or pinned entries, no subfolders, no undo of an import. | Export all snippets, one of them named "Reply: a/b?" with umlauts in the text; delete two, import all files: the two are back with name and text, the message shows 2 imported and the rest already there. Import on another platform: the same names and texts. | 🟡 ⬜ ⬜ |
 
 Note P1 and O1 (recording the hotkey): the self-test covers the field with
 simulated key presses (accepted, refused, Esc), pausing, OK, Cancel, reset and
@@ -133,7 +135,7 @@ refusals, clear history); not yet tried on the desktop or on macOS. Accepted
 limit: text pasted into the dialog that the editor alters (non-breaking
 spaces, \r\n) creates a second entry instead of converting the copied one. Not part
 of P13: abbreviations that expand while typing, formatted text or images in
-snippets, import and export (W8).
+snippets. Import and export are P25.
 Note P1 (last position), P15 to P17 and S1 (switch): covered by the self-test
 (settings dialog, geometry restored and off-screen fallback, placeholders and
 their edge cases, filter with search and Ctrl+Tab, edit dialog with paste,
@@ -158,6 +160,10 @@ order, joining, files, refusals, pinning, undo (also after the same content was
 copied again, and the marker check on the file) and the input dialog. Not
 covered: the real mouse and keyboard on any platform, dragging, and pasting a
 joined file list into a file manager.
+Note P25: the self-test covers the round trip with special names and texts, the
+import rules, skipped files, the menu, both settings buttons with Qt's own file
+dialogs, and the log. Not covered: the native file dialogs of the desktops and
+moving files between two platforms.
 Note Windows (all rows): the code paths for hotkey, paste, focus, autostart and
 OCR are written without a Windows machine; only the self-test of the release
 workflow runs on Windows (offscreen, without hotkey, focus and paste). On
@@ -180,7 +186,7 @@ a newer zip. All other Windows checks are open.
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| O1  | A settings dialog, opened from the tray menu, sets history size, size limit per entry, hotkey, autostart, skipping passwords (S1) and where the picker opens (P1). Settings are stored in a configuration file in the user's folder. The hotkey is recorded (since 2.5): click the field, press the keys, the first usable combination counts, Esc keeps the old one, "Reset to default" sets the standard one. Letters, digits and signs need Ctrl, Alt or Cmd/Win; F1 to F12 also work alone or with Shift. Only the exact combination opens the picker (F4 is not Alt+F4). Refused with a reason: Ctrl/Cmd+C, X, V, on Linux also Ctrl+Shift+C and V. The active hotkey pauses while the dialog is open; the new one applies on OK, and if the system refuses it the old one stays. No warning about shortcuts of other programs. | Change each setting, restart; the values are kept and effective. Record Ctrl+Alt+K (macOS: Cmd+Option+K), OK: it opens the picker, the old hotkey does not. Press Ctrl+V in the field: a reason shows. | ✅ ⬜ ⬜ (recording 🟡 ⬜ ⬜) |
+| O1  | A settings dialog, opened from the tray menu, sets history size, size limit per entry, hotkey, autostart, skipping passwords (S1) and where the picker opens (P1); it also has the buttons for exporting and importing snippets (P25). Settings are stored in a configuration file in the user's folder. The hotkey is recorded (since 2.5): click the field, press the keys, the first usable combination counts, Esc keeps the old one, "Reset to default" sets the standard one. Letters, digits and signs need Ctrl, Alt or Cmd/Win; F1 to F12 also work alone or with Shift. Only the exact combination opens the picker (F4 is not Alt+F4). Refused with a reason: Ctrl/Cmd+C, X, V, on Linux also Ctrl+Shift+C and V. The active hotkey pauses while the dialog is open; the new one applies on OK, and if the system refuses it the old one stays. No warning about shortcuts of other programs. | Change each setting, restart; the values are kept and effective. Record Ctrl+Alt+K (macOS: Cmd+Option+K), OK: it opens the picker, the old hotkey does not. Press Ctrl+V in the field: a reason shows. | ✅ ⬜ ⬜ (recording 🟡 ⬜ ⬜) |
 | O2  | Autostart at login can be switched on and off; the application creates and removes the autostart entry itself (Windows: the value `Clipboard` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`). | Enable, log out and in; the application is running. Disable; it is not. | 🟡 ⬜ ⬜ |
 | O3  | Only one instance runs. Starting a second one opens the window of the running instance. | Start twice; one tray icon, the window comes to the front. | ✅ ⬜ ⬜ |
 | O4  | The log file records start, stop, errors and skipped content, never copied content. Its size is limited by rotation. | Inspect the log after a test session; no copied text is present. | ✅ ⬜ ⬜ |
@@ -229,7 +235,7 @@ not tested on a Mac yet).
 | W5  | Moved to P13 in 1.5. |
 | W6  | Moved to P17 in 2.0. |
 | W7  | Moved to P7 in 2.3. |
-| W8  | Import and export of snippets (e.g. a text or JSON file). |
+| W8  | Moved to P25 in 2.7. |
 | W9  | Delete unpinned entries automatically after N days (configurable, off by default). |
 | W10 | Recognize the text of images automatically when copied and store it (encrypted), so the search finds text in pictures. |
 | W11 | Moved to P22 in 2.6. |
