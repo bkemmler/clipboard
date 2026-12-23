@@ -52,14 +52,14 @@ The column **Status** shows Debian first, then macOS, then Windows:
 |------|---------|
 | ✅   | Implemented, self-test passes, accepted by the author's milestone test. |
 | 🟡   | Implemented, but the acceptance check has not been run completely (see note). |
-| ⬜   | Not accepted yet. macOS: the code exists, no milestone was tested there. Windows: the code exists since 1.2.0, only the self-test on the GitHub runner has run. |
+| ⬜   | Not accepted yet. macOS: the code exists, no milestone was tested there. Windows: the code exists since 1.2.0; only the basic functions were tested on a real PC (see Note Windows). |
 | –    | Does not apply to this platform. |
 
 ### 4.1 Capture
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| C1  | Capture plain text. | Copy text in an editor; it appears as the top entry within 1 second. | ✅ ⬜ ⬜ |
+| C1  | Capture plain text. | Copy text in an editor; it appears as the top entry within 1 second. | ✅ ⬜ ✅ |
 | C2  | Capture formatted text with its formatting. | Copy bold text from a browser or word processor, paste the entry later into a word processor; formatting is kept. | ✅ ⬜ ⬜ |
 | C3  | Capture images. | Copy an image from a browser and take a screenshot to the clipboard; both appear with a thumbnail and paste correctly into an image-capable application. | ✅ ⬜ ⬜ |
 | C4  | Capture copied files as references (paths), not file contents. | Copy two files in the file manager, select the entry later, paste in the file manager; both files are pasted. | ✅ ⬜ ⬜ |
@@ -85,9 +85,9 @@ line; accepted by the author.
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| P1  | A global hotkey opens the picker at the mouse position. Default: Super+V on Linux, Cmd+Shift+V on macOS, Win+Alt+V on Windows (Win+V is the Windows clipboard history, Ctrl+Shift+V and Ctrl+Alt+V are used by Office). Configurable on Linux and Windows. On Windows the picker takes the keyboard focus from the active application. Since 2.0 the setting "Open at" offers "last position": the picker opens where it was closed, with its size; a spot on no screen is moved back onto a screen (Qt) or falls back to the mouse pointer. | Press the hotkey while another application is active; the picker appears at the mouse pointer and typing goes to its search. With "last position": move and resize the picker, close it, open it again; it is in the same place and size. | ✅ ⬜ ⬜ (last position 🟡) |
+| P1  | A global hotkey opens the picker at the mouse position. Default: Super+V on Linux, Cmd+Shift+V on macOS, Win+Alt+V on Windows (Win+V is the Windows clipboard history, Ctrl+Shift+V and Ctrl+Alt+V are used by Office). Configurable on Linux and Windows. On Windows the picker takes the keyboard focus from the active application. Since 2.0 the setting "Open at" offers "last position": the picker opens where it was closed, with its size; a spot on no screen is moved back onto a screen (Qt) or falls back to the mouse pointer. | Press the hotkey while another application is active; the picker appears at the mouse pointer and typing goes to its search. With "last position": move and resize the picker, close it, open it again; it is in the same place and size. | ✅ ⬜ ✅ (last position 🟡 ⬜ ⬜) |
 | P2  | The picker is fully usable by keyboard: typing filters immediately, arrow keys select, Esc (on an empty search, see P14) or a click outside closes; a click on its title bar (to move it) does not. | Operate the picker without touching the mouse. | ✅ ⬜ ⬜ |
-| P3  | Enter performs a direct paste of the selected entry into the previously active application. | With a text editor active: hotkey, select, Enter; the text appears in the editor. | ✅ ⬜ ⬜ |
+| P3  | Enter performs a direct paste of the selected entry into the previously active application. | With a text editor active: hotkey, select, Enter; the text appears in the editor. | ✅ ⬜ ✅ |
 | P4  | Shift+Enter pastes the entry as plain text without formatting. | Paste a formatted entry into a word processor with Shift+Enter; no formatting arrives. | ✅ ⬜ ⬜ |
 | P5  | Alt+1 to Alt+9 directly paste the entry at that position. | Alt+2 pastes the second visible entry. | ✅ ⬜ ⬜ |
 | P6  | Delete removes the selected entry. | Press Delete; the entry disappears and stays gone after a restart. | ✅ ⬜ ⬜ |
@@ -146,8 +146,10 @@ to a file. Not covered: reading the class of the real active window and the
 Ctrl+Shift+V keystroke, the real browser, file manager and save dialog.
 Note Windows (all rows): the code paths for hotkey, paste, focus, autostart and
 OCR are written without a Windows machine; only the self-test of the release
-workflow runs on Windows (offscreen, without hotkey, focus and paste). The
-author tests the zip on Windows 11.
+workflow runs on Windows (offscreen, without hotkey, focus and paste). On
+2026-12-23 the author tested the basic functions on Windows 11: start the zip,
+copy, Win+Alt+V, paste (C1, P1, P3, O8). Open for O8: replacing the folder with
+a newer zip. All other Windows checks are open.
 
 ### 4.4 Protection of sensitive content
 
@@ -171,7 +173,7 @@ author tests the zip on Windows 11.
 | O5  | Installation from source: system packages via `apt` on Debian, a Python environment via `pip` on macOS and Windows. The README describes them. | Fresh install on all platforms following the README only. | 🟡 ⬜ ⬜ |
 | O6  | The picker opens without noticeable delay; guide value below 0.3 seconds with a full history. | Measure with 500 entries. | 🟡 ⬜ ⬜ |
 | O7  | When idle the application uses no noticeable CPU; guide value below 1 %. | Observe in the system monitor for one minute on all platforms. | 🟡 ⬜ ⬜ |
-| O8  | Windows 11 x64 portable build (since 2.2, was wish W1): GitHub Actions builds `Clipboard-<version>-windows.zip` with the folder `Clipboard\` (no version in the name) containing `Clipboard.exe`, after the self-test passed on a Windows runner. No installer, no Start menu entry, not signed (the README explains the SmartScreen warning, pinning, updating and removal). Only the program is portable: data, settings and log are in `%APPDATA%\Clipboard`, the key in the Windows Credential Manager. Moving the folder needs "Start at login" to be ticked again. | Unzip, start `Clipboard.exe` past SmartScreen, copy and paste with Win+Alt+V; replace the folder with a newer zip, the history is still there. | – – ⬜ |
+| O8  | Windows 11 x64 portable build (since 2.2, was wish W1): GitHub Actions builds `Clipboard-<version>-windows.zip` with the folder `Clipboard\` (no version in the name) containing `Clipboard.exe`, after the self-test passed on a Windows runner. No installer, no Start menu entry, not signed (the README explains the SmartScreen warning, pinning, updating and removal). Only the program is portable: data, settings and log are in `%APPDATA%\Clipboard`, the key in the Windows Credential Manager. Moving the folder needs "Start at login" to be ticked again. | Unzip, start `Clipboard.exe` past SmartScreen, copy and paste with Win+Alt+V; replace the folder with a newer zip, the history is still there. | – – 🟡 |
 | O9  | macOS permission (since 2.3, one instead of two since 2.4): every start checks the permission for direct paste. If it is missing, a window shows its status, a button to the settings page and the name of the page for each macOS version (27.3: System & App Protection Override, 27.0: Device Control and Data Access, 26: Accessibility), and macOS is asked for it. The status refreshes every 2 seconds; once allowed, direct paste starts without a restart. "Restart Clipboard" covers the case that macOS applies it only to a new start. A checkbox switches the window off at start; the tray menu entry "Permissions..." (macOS only) opens it at any time. The README and `mac-permissions.sh --remove` say how to remove the permissions. | Remove the permission, start: the window opens, allow it: the status changes to allowed and Enter pastes. Start again: no window. Remove it, untick the checkbox, start: no window. | – ⬜ – |
 
 Notes on 🟡 (Debian):
@@ -244,7 +246,7 @@ not tested on a Mac yet).
 | 1   | Technical spike: global hotkey and simulated paste on both platforms. | P1 and P3 work in a minimal test program on Debian and macOS. If macOS fails, the approach is decided anew before further work. | ✅ Debian (0.2.0), reviewed (0.7.0). ⬜ macOS: deferred, permission unsolved. |
 | 2   | Core functions: picker with keyboard operation, preview, pinning, plain-text paste, delete, pause. | Sections 4.1 to 4.4 pass. | ✅ Debian (0.8.0), reviewed (0.9.0). ⬜ macOS. |
 | 3   | Operation: settings dialog, autostart, single instance, log rotation, README. | Section 4.5 passes. | ✅ Debian (0.10.0), reviewed (0.11.0), open points under 4.5. ⬜ macOS. |
-| 4   | Windows 11 port (1.2.0): all features of 1.1.0, portable zip (O8). | Section 4 passes on Windows 11. | 🔧 implemented and reviewed, ⬜ tested on Windows. |
+| 4   | Windows 11 port (1.2.0): all features of 1.1.0, portable zip (O8). | Section 4 passes on Windows 11. | 🟡 implemented and reviewed, basic functions tested on Windows 11, the rest is open. |
 
 After each milestone an independent code review is carried out.
 

@@ -4,8 +4,8 @@ Clipboard history with a global hotkey for Linux (X11), macOS and Windows 11.
 Version 1.4.0 (encrypted history, snippets with placeholders, filter tabs, edit
 and paste, paste transformed, text recognition in images; see
 `REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The macOS
-and Windows packages are built by the release workflow; the Windows version is
-not yet tested on a real Windows PC.
+and Windows packages are built by the release workflow; on a real Windows 11 PC
+only the basic functions (start, copy, hotkey, paste) are tested so far.
 
 > **Mac users:** Clipboard works without any macOS permission; only pasting for
 > you needs one. How to take permissions away again:
