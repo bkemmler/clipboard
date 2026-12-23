@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS, Windows 11).
 
-Version: 1.4.0
+Version: 1.5.0
 Changelog:
+  1.5.0  2026-12-23  The settings dialog records the hotkey: click the field and press the keys, "Reset to default"
+                     brings the standard one back; now on macOS too (P1, O1). Ctrl/Cmd+C, X and V are refused, F1 to
+                     F12 work without a modifier. Linux: hotkeys with Shift and a digit or sign, or with Alt and
+                     Shift, no longer get stuck or depend on the order of the keys. Linux and Windows: the hotkey no
+                     longer fires with further modifiers held (F4 is not Alt+F4).
   1.4.0  2026-12-23  macOS: the hotkey is registered with the system (RegisterEventHotKey) instead of reading the
                      keyboard, so it needs no permission; Input Monitoring is no longer used. Only direct paste needs
                      one, which macOS 27.3 moved to "System & App Protection Override": the permission window names
@@ -115,16 +120,16 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from PyQt6.QtCore import (QBuffer, QByteArray, QDir, QEvent, QIODevice, QMimeData, QMimeDatabase, QPoint, QRect,
                           QSaveFile, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, pyqtSignal)
-from PyQt6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPalette,
-                         QPixmap, QShortcut)
+from PyQt6.QtGui import (QColor, QCursor, QDesktopServices, QFocusEvent, QFont, QFontMetrics, QIcon, QImage, QKeyEvent,
+                         QKeySequence, QPainter, QPalette, QPixmap, QShortcut)
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                             QFileDialog, QFormLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+                             QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
                              QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QStackedWidget, QStyle,
                              QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabBar, QToolButton,
                              QVBoxLayout, QWidget)
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -139,9 +144,15 @@ WIN_TRANSIENT = ("Ole Private Data", "Object Descriptor", "Link Source", "Link S
                  "Embed Source", "Preferred DropEffect", OPT_OUT)
 MAC = sys.platform == "darwin"
 WIN = sys.platform == "win32"
-# Display text; on Linux and Windows also the pynput syntax (<cmd> = Super/Windows key). macOS: fixed in
-# hotkey_mac(). Windows: Win+V is the system's own history, Ctrl+Shift+V and Ctrl+Alt+V are taken by Office.
+# Default hotkey in pynput syntax (<cmd> = Super/Windows key), see hotkey_text() for the display. macOS registers the
+# key code stored next to it. Windows: Win+V is the system's own history, Ctrl+Shift+V and Ctrl+Alt+V are taken by Office.
 HOTKEY = "<cmd>+<shift>+v" if MAC else "<cmd>+<alt>+v" if WIN else "<cmd>+v"
+# P1: modifiers in the order of the display, with their Carbon flag (macOS) and the name users know
+MODIFIERS = {"<cmd>": (0x100, "Cmd" if MAC else "Win" if WIN else "Super"), "<ctrl>": (0x1000, "Control" if MAC else "Ctrl"),
+             "<alt>": (0x800, "Option" if MAC else "Alt"), "<shift>": (0x200, "Shift")}
+# Copy and paste keys; Clipboard sends the paste ones itself, as a hotkey they would open its window again
+RESERVED = {("<cmd>" if MAC else "<ctrl>") + "+" + key for key in "cxv"} | (
+    set() if MAC or WIN else {"<ctrl>+<shift>+c", "<ctrl>+<shift>+v"})
 # shortcut: fixed wait for the previous app to regain focus, make it a setting if slow machines miss pastes
 PASTE_DELAY_MS = 150
 # shortcut: key code 9 is the V key on QWERTY/QWERTZ, map it via the layout for Dvorak & co.
@@ -771,7 +782,8 @@ class Window(QWidget):
         self.load_settings()
         self.send_paste = None  # set by start_hotkey(); None = clipboard-only mode
         self.ocr, self.ocr_job = ocr_image, None  # P18: engine (the selftest puts in a stub), running recognition
-        self.listener = None  # Linux: the pynput hotkey thread
+        self.hotkey_off = None  # function that switches the running hotkey off, see stop_hotkey()
+        self.hotkey_parts = None  # macOS: Carbon library and event handler, installed once
         self.db_arg = None  # --db of this start, passed on to the autostart entry
         self.permissions, self.restart = None, False  # O9: the permission window, start again after quitting
         self.setWindowTitle(f"Clipboard {VERSION}")
@@ -853,8 +865,12 @@ class Window(QWidget):
                 return default
         self.max_items = number("history_size", MAX_ITEMS, 100, MAX_ITEMS)
         self.max_bytes = number("max_entry_mb", MAX_ENTRY_MB, 1, 200) * 1024 * 1024
-        # shortcut: the macOS hotkey is fixed (key code in hotkey_mac), parse the setting there if needed
-        self.hotkey_spec = HOTKEY if MAC else s.value("hotkey", HOTKEY, type=str)
+        self.hotkey_spec, self.hotkey_code = s.value("hotkey", HOTKEY, type=str), MAC_KEY_V
+        if MAC:  # the key code counts there, the text is only for the display and the modifiers
+            if s.contains("hotkey_keycode"):
+                self.hotkey_code = number("hotkey_keycode", MAC_KEY_V, 0, 127)
+            else:
+                self.hotkey_spec = HOTKEY
         self.skip_secrets = s.value("skip_secrets", True, type=bool)  # S1
         self.open_at = "last" if s.value("open_at", "mouse", type=str) == "last" else "mouse"  # P1
 
@@ -1384,16 +1400,163 @@ class Window(QWidget):
             force_foreground(int(self.winId()))
 
 
+def hotkey_text(spec):
+    """P1: a hotkey for people: "<cmd>+<alt>+v" -> "Win+Alt+V"."""
+    names = []
+    for part in re.findall(r"<[^>]+>|[^+]|\+$", spec):  # the key itself may be a plus sign
+        if part in MODIFIERS:
+            names.append(MODIFIERS[part][1])
+        else:  # "ß".upper() is "SS"
+            names.append(part if part == "ß" else part.strip("<>").capitalize())
+    return "+".join(names)
+
+
+def hotkey_from_event(event):
+    """P1: the hotkey of a Qt key press in pynput syntax, None if the key cannot be used as one.
+    shortcut: non-Latin layouts on Linux and Windows: this reports the Latin letter, pynput the other one, so such a
+    hotkey does not fire; take the letter from the keysym or scan code if users need it."""
+    key, held, Mod = event.key(), event.modifiers(), Qt.KeyboardModifier
+    if Qt.Key.Key_F1 <= key <= Qt.Key.Key_F12:
+        name = f"<f{key - Qt.Key.Key_F1 + 1}>"
+    else:
+        if held & Mod.KeypadModifier:  # pynput has other codes for the number pad
+            return None
+        if WIN:  # pynput compares the character without Shift there, on Linux the one with Shift
+            import ctypes
+            key = ctypes.windll.user32.MapVirtualKeyW(event.nativeVirtualKey(), 2)  # MAPVK_VK_TO_CHAR, dead keys: bit 31
+        name = chr(key).lower() if 0x20 < key < 0x110000 else ""
+        if len(name) != 1 or not name.isprintable():
+            return None
+    # Qt swaps them on macOS: Control is the Cmd key there and Meta the Control key
+    flags = {"<cmd>": Mod.ControlModifier if MAC else Mod.MetaModifier,
+             "<ctrl>": Mod.MetaModifier if MAC else Mod.ControlModifier, "<alt>": Mod.AltModifier, "<shift>": Mod.ShiftModifier}
+    return "+".join([part for part in MODIFIERS if held & flags[part]] + [name])
+
+
+def hotkey_problem(spec):
+    """P1: why a recorded hotkey is refused, or None."""
+    if spec is None:
+        return "This key cannot be used, take a letter, digit, sign or F1 to F12."
+    if spec in RESERVED:
+        return f"{hotkey_text(spec)} is needed for copy and paste."
+    if not re.search(r"<(cmd|ctrl|alt|f\d+)>", spec):
+        names = [MODIFIERS[part][1] for part in ("<ctrl>", "<alt>", "<cmd>")]
+        return f"{hotkey_text(spec)} is used for typing. Add {names[0]}, {names[1]} or {names[2]}."
+    return None
+
+
+class HotkeyEdit(QLineEdit):
+    """P1: records the hotkey. After a click or Tab it waits for the first usable combination; Esc keeps the old one."""
+    HINT = "To change the hotkey, click its field and press the keys."
+    MODIFIER_KEYS = (Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt, Qt.Key.Key_Meta, Qt.Key.Key_AltGr,
+                     Qt.Key.Key_Super_L, Qt.Key.Key_Super_R, Qt.Key.Key_CapsLock, Qt.Key.Key_NumLock)
+
+    def __init__(self, spec, code, hint):
+        super().__init__(readOnly=True, placeholderText="Press the keys, Esc cancels")
+        self.setAccessibleName("Hotkey")
+        self.hint = hint  # label for the instruction or the reason of a refusal
+        self.set(spec, code)
+
+    def set(self, spec, code):
+        self.spec, self.code = spec, code
+        self.stop()
+
+    def start(self):
+        self.recording = True
+        self.clear()
+
+    def stop(self):
+        self.recording = False
+        self.setText(hotkey_text(self.spec))
+        self.hint.setText(self.HINT)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason):
+            self.start()  # not when the user only comes back from another window
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        if self.recording:
+            self.stop()
+
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        self.start()  # again, the field may still have the focus
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ShortcutOverride and self.recording:
+            event.accept()  # the keys come here, not to a shortcut of the dialog
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if event.isAutoRepeat():
+            return  # Esc held a moment too long must not close the dialog
+        if not self.recording:
+            super().keyPressEvent(event)  # Enter and Esc reach the dialog
+        elif event.key() == Qt.Key.Key_Escape:
+            self.stop()
+        elif event.key() not in self.MODIFIER_KEYS:
+            spec = hotkey_from_event(event)
+            problem = hotkey_problem(spec)
+            if problem:
+                self.hint.setText(problem)
+            else:
+                self.set(spec, event.nativeVirtualKey())
+
+
+def hotkey_matcher(keyboard, spec, emit, canonical):
+    """P1: the press and release callbacks for a pynput listener, like its GlobalHotKeys (ValueError on a bad hotkey), but
+    right on X11, where a key arrives as the character it has with Shift: "!" is pressed, "1" released if Shift went
+    first. pynput would keep the "!" and fire on Ctrl+Shift alone. Alt with Shift held arrives as Meta. Unlike pynput it
+    does not fire with further modifiers held: F4 is not Alt+F4."""
+    keys, Key = keyboard.HotKey.parse(spec), keyboard.Key
+    plain = [key for key in keys if isinstance(key, keyboard.KeyCode)]
+    codes = {Key.cmd: (0x5B, 0x5C), Key.ctrl: (0x11,), Key.alt: (0x12,), Key.shift: (0x10,)}  # Windows key codes
+    allowed, held = set(keys), set()
+    if plain and plain[-1].char and not plain[-1].char.isalnum():
+        allowed.add(Key.shift)  # "<ctrl>+!" typed in before 1.5.0: the sign itself needs Shift
+
+    def exact():
+        down = held
+        if WIN:  # ask the system: after Win+L the release goes to the lock screen and never arrives here
+            import ctypes
+            down = {key for key, vks in codes.items() if any(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000 for vk in vks)}
+        if down <= allowed:
+            emit()
+    hotkey = keyboard.HotKey(keys, exact)
+
+    def known(key):
+        if not WIN and getattr(key, "vk", None) in (0xFFE7, 0xFFE8):  # Meta_L, Meta_R
+            return keyboard.Key.alt
+        return canonical(key)
+
+    def press(key, injected=False):  # older pynput versions pass no second argument
+        if not injected:
+            key = known(key)
+            if key in codes:
+                held.add(key)
+            hotkey.press(key)
+
+    def release(key, injected=False):
+        if not injected:
+            key = known(key)
+            held.discard(key)
+            for one in plain if isinstance(key, keyboard.KeyCode) else [key]:
+                hotkey.release(one)
+    return press, release
+
+
 def hotkey_pynput(win):
     """Linux/X11 and Windows: hotkey listener thread and paste keystroke (XTest, SendInput) via pynput. Returns the
     paste function. Windows: neither reaches windows that run as administrator (UIPI)."""
-    if not any(m in win.hotkey_spec for m in ("<ctrl>", "<alt>", "<cmd>", "<shift>")):
-        raise ValueError("a hotkey needs a modifier (<ctrl>, <alt>, <cmd> or <shift>), else typing opens the picker")
     from pynput import keyboard
-    listener = keyboard.GlobalHotKeys({win.hotkey_spec: win.hotkey.emit})  # ValueError on a bad hotkey
+    press, release = hotkey_matcher(keyboard, win.hotkey_spec, win.hotkey.emit, lambda key: listener.canonical(key))
+    listener = keyboard.Listener(on_press=press, on_release=release)
     listener.daemon = True
     listener.start()
-    win.listener = listener
+    win.hotkey_off = listener.stop
     kb = keyboard.Controller()
 
     def send_paste():
@@ -1438,37 +1601,43 @@ def paste_in_terminal():
 
 
 def hotkey_mac(win):
-    """macOS: registers Cmd+Shift+V with the system (Carbon, on the main thread). It needs no permission, because the
+    """macOS: registers the hotkey with the system (Carbon, on the main thread). It needs no permission, because the
     app never sees other keys, and the front app does not get the hotkey (many use Cmd+Shift+V themselves).
 
     pynput is not used here: its listener thread and controller query the keyboard layout
     concurrently, which crashed Python (segfault in keycode_context)."""
     import ctypes
     from ctypes import POINTER, byref, c_int32, c_uint32, c_ulong, c_void_p
-    carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
 
     class Pair(ctypes.Structure):  # EventTypeSpec (class, kind) and EventHotKeyID (signature, id)
         _fields_ = [("first", c_uint32), ("second", c_uint32)]
-    callback = ctypes.CFUNCTYPE(c_int32, c_void_p, c_void_p, c_void_p)
-    carbon.GetApplicationEventTarget.argtypes = []
-    carbon.GetApplicationEventTarget.restype = c_void_p
-    carbon.InstallEventHandler.argtypes = [c_void_p, callback, c_ulong, POINTER(Pair), c_void_p, POINTER(c_void_p)]
-    carbon.RegisterEventHotKey.argtypes = [c_uint32, c_uint32, Pair, c_void_p, c_uint32, POINTER(c_void_p)]
+    if win.hotkey_parts is None:  # once: a second handler would open the picker twice
+        carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+        callback = ctypes.CFUNCTYPE(c_int32, c_void_p, c_void_p, c_void_p)
+        carbon.GetApplicationEventTarget.argtypes = []
+        carbon.GetApplicationEventTarget.restype = c_void_p
+        carbon.InstallEventHandler.argtypes = [c_void_p, callback, c_ulong, c_void_p, c_void_p, POINTER(c_void_p)]
 
-    @callback
-    def on_hotkey(call, event, data):
-        QTimer.singleShot(0, win.popup)
-        return 0
-    target, handler, registered = carbon.GetApplicationEventTarget(), c_void_p(), c_void_p()
-    pressed = Pair(0x6B657962, 5)  # kEventClassKeyboard "keyb", kEventHotKeyPressed
-    status = carbon.InstallEventHandler(target, on_hotkey, 1, byref(pressed), None, byref(handler))
-    if status:
-        raise RuntimeError(f"InstallEventHandler: error {status}")
-    win.hotkey_parts = on_hotkey  # keep it alive: macOS calls it
-    # cmdKey 0x100 + shiftKey 0x200; the id is any pair unique in this app
-    status = carbon.RegisterEventHotKey(MAC_KEY_V, 0x300, Pair(0x436C6970, 1), target, 0, byref(registered))
+        @callback
+        def on_hotkey(call, event, data):
+            QTimer.singleShot(0, win.popup)
+            return 0
+        pressed = Pair(0x6B657962, 5)  # kEventClassKeyboard "keyb", kEventHotKeyPressed
+        status = carbon.InstallEventHandler(carbon.GetApplicationEventTarget(), on_hotkey, 1, byref(pressed), None,
+                                            byref(c_void_p()))
+        if status:
+            raise RuntimeError(f"InstallEventHandler: error {status}")
+        win.hotkey_parts = carbon, on_hotkey  # keep it alive: macOS calls it
+    carbon, registered = win.hotkey_parts[0], c_void_p()
+    carbon.RegisterEventHotKey.argtypes = [c_uint32, c_uint32, Pair, c_void_p, c_uint32, POINTER(c_void_p)]
+    carbon.UnregisterEventHotKey.argtypes = [c_void_p]
+    modifiers = sum(flag for part, (flag, _) in MODIFIERS.items() if part in win.hotkey_spec)
+    # the id is any pair unique in this app
+    status = carbon.RegisterEventHotKey(win.hotkey_code, modifiers, Pair(0x436C6970, 1),
+                                        carbon.GetApplicationEventTarget(), 0, byref(registered))
     if status:
         raise RuntimeError(f"RegisterEventHotKey: error {status}")
+    win.hotkey_off = lambda: carbon.UnregisterEventHotKey(registered)
 
 
 def paste_mac():
@@ -1480,11 +1649,23 @@ def paste_mac():
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
 
 
+def stop_hotkey(win):
+    """Switches the global hotkey off. Returns True if it was active."""
+    off, win.hotkey_off = win.hotkey_off, None
+    if off:
+        off()
+    return off is not None
+
+
 def start_hotkey(win):
     """Sets up the global hotkey and the paste keystroke (win.send_paste, None: the user pastes). Returns False if the
     hotkey does not work."""
+    stop_hotkey(win)
     win.send_paste = None
     try:
+        # looser than hotkey_problem(): hotkeys typed in before 1.5.0 stay valid
+        if not re.search(r"<(ctrl|alt|cmd|shift|f\d+)>", win.hotkey_spec):
+            raise ValueError("it needs a modifier (<ctrl>, <alt>, <cmd> or <shift>), else typing opens the picker")
         if MAC:
             hotkey_mac(win)  # works without the permission, which is only for pasting
             log.info("Direct paste: %s", "allowed" if update_paste(win) else "missing")
@@ -1543,7 +1724,7 @@ def permission_window(win, only_missing=False, check=mac_permission):
     form = QFormLayout(dialog)
     who = "Clipboard" if getattr(sys, "frozen", False) else "the program that runs Clipboard (e.g. Terminal)"
     form.addRow(QLabel(f"macOS must allow {who} to paste into other apps. This is optional: without it the hotkey "
-                       "Cmd+Shift+V still works, you select an entry and press Cmd+V yourself.", wordWrap=True))
+                       f"{hotkey_text(win.hotkey_spec)} still works, you select an entry and press Cmd+V yourself.", wordWrap=True))
     paste, button = QLabel(objectName="paste"), QPushButton("Open settings")
     # not verified on macOS 27.3: it may open the page "Accessibility" there, so the text below names the right one
     button.clicked.connect(lambda: subprocess.Popen(
@@ -1735,14 +1916,27 @@ def edit_dialog(win, text):
 
 def settings_dialog(win):
     """O1: history size, size limit, hotkey and autostart. Values apply at once and are kept in settings.ini."""
-    dialog = QDialog(win)
+    def store_hotkey(spec, code):
+        win.settings.setValue("hotkey", spec)
+        if MAC:
+            win.settings.setValue("hotkey_keycode", code)
+    for dialog in win.findChildren(QDialog, "settings"):
+        if dialog.isVisible():  # the tray menu may still work: a second one would overwrite the values of the first
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+    dialog = QDialog(win, objectName="settings")
     dialog.setWindowTitle("Clipboard settings")
     form = QFormLayout(dialog)
     size = QSpinBox(minimum=100, maximum=MAX_ITEMS, value=win.max_items)
     limit = QSpinBox(minimum=1, maximum=200, value=win.max_bytes // (1024 * 1024), suffix=" MB")
-    hotkey = QLineEdit(win.hotkey_spec, enabled=not MAC)
-    hotkey.setToolTip("Cmd+Shift+V, fixed on macOS in this version" if MAC else
-                      f"pynput syntax, e.g. {HOTKEY} (cmd = {'Windows' if WIN else 'Super'} key) or <ctrl>+<alt>+v")
+    hint = QLabel()
+    hotkey = HotkeyEdit(win.hotkey_spec, win.hotkey_code, hint)
+    reset = QPushButton("Reset to default", autoDefault=False)
+    reset.clicked.connect(lambda: hotkey.set(HOTKEY, MAC_KEY_V))
+    hotkey_row = QHBoxLayout()
+    hotkey_row.addWidget(hotkey, 1)
+    hotkey_row.addWidget(reset)
     autostart = QCheckBox(checked=autostart_on())
     secrets = QCheckBox(checked=win.skip_secrets)  # S1
     secrets.setToolTip("Password managers such as KeePassXC or 1Password mark copied passwords")
@@ -1751,7 +1945,8 @@ def settings_dialog(win):
     open_at.setCurrentIndex(win.open_at == "last")
     form.addRow("History size (entries)", size)
     form.addRow("Size limit per entry", limit)
-    form.addRow("Hotkey", hotkey)
+    form.addRow("Hotkey", hotkey_row)
+    form.addRow(hint)
     form.addRow("Start at login", autostart)
     form.addRow("Skip passwords from password managers", secrets)
     form.addRow("Open at", open_at)
@@ -1759,29 +1954,29 @@ def settings_dialog(win):
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     form.addRow(buttons)
+    was_active = stop_hotkey(win)  # else pressing the current hotkey opens the picker instead of reaching the field
     if not dialog.exec():
+        if was_active:
+            start_hotkey(win)
         return
-    old_hotkey = win.hotkey_spec
+    old_hotkey = win.hotkey_spec, win.hotkey_code
     win.settings.setValue("history_size", size.value())
     win.settings.setValue("max_entry_mb", limit.value())
     win.settings.setValue("skip_secrets", secrets.isChecked())
     win.settings.setValue("open_at", "last" if open_at.currentIndex() else "mouse")
-    if not MAC:
-        win.settings.setValue("hotkey", hotkey.text().strip())
+    store_hotkey(hotkey.spec, hotkey.code)
     win.settings.sync()
     win.load_settings()
     log.info("Settings saved: history size %d, size limit %d MB, hotkey %s, skip passwords %s, open at %s",
              win.max_items, limit.value(), win.hotkey_spec, win.skip_secrets, win.open_at)
-    if win.hotkey_spec != old_hotkey:
-        if win.listener:
-            win.listener.stop()
-        if not start_hotkey(win):  # invalid: back to the previous hotkey
-            rejected = win.hotkey_spec
-            win.settings.setValue("hotkey", old_hotkey)
-            win.load_settings()
-            state = f"{old_hotkey} stays active" if start_hotkey(win) else "no hotkey is active"
-            QMessageBox.warning(win, "Clipboard", f"The hotkey {rejected} cannot be used, {state}. "
-                                                  "Details in clipboard.log.")
+    changed = (win.hotkey_spec, win.hotkey_code) != old_hotkey
+    if (changed or was_active) and not start_hotkey(win) and changed:  # refused: back to the previous hotkey
+        rejected = hotkey_text(win.hotkey_spec)
+        store_hotkey(*old_hotkey)
+        win.load_settings()
+        state = f"{hotkey_text(win.hotkey_spec)} stays active" if start_hotkey(win) else "no hotkey is active"
+        QMessageBox.warning(win, "Clipboard", f"The hotkey {rejected} cannot be used, {state}. "
+                                              "Details in clipboard.log.")
     if autostart.isChecked() != autostart_on():
         try:
             set_autostart(autostart.isChecked(), db=win.db_arg)
@@ -2254,6 +2449,90 @@ def selftest(app):
     assert QSettings(settings_path, QSettings.Format.IniFormat).value("max_entry_mb", type=int) == 5
     assert not win.skip_secrets and win.open_at == "last"
 
+    # P1: the field records the hotkey, refuses unusable keys with a reason, and the dialog pauses the running hotkey
+    Mod, ctrl = Qt.KeyboardModifier, "<cmd>" if MAC else "<ctrl>"  # Qt's Control is Cmd on macOS
+
+    def press(field, key, mods=Mod.NoModifier, repeat=False):
+        """Like a real key press; on Windows the character comes from the native key code (same as Qt's for A-Z, 0-9)."""
+        app.sendEvent(field, QKeyEvent(QEvent.Type.KeyPress, key, mods, 0, int(key), 0, "", repeat))
+    field = HotkeyEdit(HOTKEY, MAC_KEY_V, QLabel())
+    press(field, Qt.Key.Key_B, Mod.ControlModifier)
+    assert field.spec == HOTKEY and field.text() == hotkey_text(HOTKEY), "records only after the click"
+    V, A, Alt = Qt.Key.Key_V, Mod.ControlModifier, Mod.AltModifier
+    for code, mods, want in ((V, Alt | A, f"{ctrl}+<alt>+v"), (V, Alt | Mod.MetaModifier, f"<{'ctrl' if MAC else 'cmd'}>+<alt>+v"),
+                            (Qt.Key.Key_7, A, f"{ctrl}+7"), (Qt.Key.Key_F1, Mod.NoModifier, "<f1>"),
+                            (Qt.Key.Key_F12, Mod.ShiftModifier, "<shift>+<f12>")):
+        field.start()
+        press(field, Qt.Key.Key_Control, A)
+        assert field.recording, "a modifier alone is not complete"
+        press(field, code, mods)
+        assert (field.spec, field.recording, field.hint.text()) == (want, False, field.HINT), (field.spec, field.hint.text())
+    kept = field.spec
+    field.start()
+    refused = [(V, Mod.NoModifier), (V, Mod.ShiftModifier), (V, A), (Qt.Key.Key_C, A), (Qt.Key.Key_X, A),
+               (Qt.Key.Key_5, A | Mod.KeypadModifier)]
+    if not WIN:  # there the character comes from the key code, which these keys need
+        refused += [(Qt.Key.Key_Left, A), (Qt.Key.Key_Dead_Acute, A), (Qt.Key.Key_Space, A)]
+    if not (MAC or WIN):
+        refused += [(V, A | Mod.ShiftModifier), (Qt.Key.Key_C, A | Mod.ShiftModifier)]
+    for code, mods in refused:
+        field.hint.clear()
+        press(field, code, mods)
+        assert field.recording and field.hint.text() not in ("", field.HINT) and field.spec == kept, (code, mods)
+    press(field, Qt.Key.Key_Escape)
+    assert not field.recording and field.text() == hotkey_text(kept) and field.hint.text() == field.HINT, "Esc keeps the old one"
+    assert hotkey_text("<ctrl>+<alt>++").endswith("+Alt++" if not MAC else "+Option++") and hotkey_text("<f5>") == "F5"
+    assert hotkey_text("<alt>+ß").endswith("+ß")
+    app.sendEvent(field, QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.ActiveWindowFocusReason))
+    assert not field.recording, "coming back from another window must not record"
+    app.sendEvent(field, QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.TabFocusReason))
+    assert field.recording
+    field.stop()
+
+    real_start, started, refuse = start_hotkey, [], []
+
+    def fake_start(w):  # no real hotkey in the test
+        started.append(w.hotkey_spec)
+        w.hotkey_off = None if w.hotkey_spec in refuse else lambda: started.append("off")
+        return w.hotkey_off is not None
+
+    def in_dialog(finish, key=None):
+        dialog = app.activeModalWidget()
+        edit = dialog.findChild(HotkeyEdit)
+        assert win.hotkey_off is None, "the hotkey pauses while the dialog is open"
+        if key:
+            QTest.mouseClick(edit, Qt.MouseButton.LeftButton)
+            assert edit.recording
+            press(edit, Qt.Key.Key_Escape)
+            press(edit, Qt.Key.Key_Escape, repeat=True)
+            settings_dialog(win)  # a second one: returns at once
+            assert app.activeModalWidget() is dialog
+            assert dialog.isVisible() and not edit.recording, "Esc ends the recording, not the dialog"
+            QTest.mouseClick(edit, Qt.MouseButton.LeftButton)
+            press(edit, key, Alt | A)
+        else:
+            next(b for b in dialog.findChildren(QPushButton) if b.text() == "Reset to default").click()
+        if refuse:  # the message about the refused hotkey
+            QTimer.singleShot(500, lambda: app.activeModalWidget().accept())
+        getattr(dialog, finish)()
+    globals()["start_hotkey"] = fake_start
+    try:
+        before = win.hotkey_spec
+        new = f"{ctrl}+<alt>+k"
+        for finish, code, bad, want in (("reject", Qt.Key.Key_K, [], [before]), ("accept", Qt.Key.Key_K, [], [new]),
+                                       ("accept", Qt.Key.Key_J, [f"{ctrl}+<alt>+j"], [f"{ctrl}+<alt>+j", new]),
+                                       ("accept", None, [], [HOTKEY])):
+            fake_start(win)
+            started.clear()
+            refuse[:] = bad
+            QTimer.singleShot(100, lambda: in_dialog(finish, code))
+            settings_dialog(win)
+            assert started == ["off"] + want and win.hotkey_spec == want[-1], (started, win.hotkey_spec)
+            assert win.settings.value("hotkey") == (want[-1] if finish == "accept" else before)
+        assert win.hotkey_code == MAC_KEY_V, "the default has its own key code"
+    finally:
+        globals()["start_hotkey"], win.hotkey_off = real_start, None
+
     # S1 switched off: content marked as secret is stored like any other
     copy(text_md("pw stored", **{"x-kde-passwordManagerHint": b"secret"}))
     assert count("dect(text)='pw stored'") == 1, "with the setting off a password is recorded"
@@ -2647,7 +2926,13 @@ def selftest(app):
     # P1 macOS: the system accepts the hotkey without a permission, and its event opens the picker
     if MAC:
         assert type(mac_permission()) is bool
+        for spec, code in (("<ctrl>+<alt>+k", 40), (HOTKEY, MAC_KEY_V)):  # another one, then the default again
+            win.hotkey_spec, win.hotkey_code = spec, code
+            hotkey_mac(win)
+            assert win.hotkey_off() == 0, "switching the hotkey off must work"
         hotkey_mac(win)
+        popups, real_popup = [], win.popup
+        win.popup = lambda: (popups.append(1), real_popup())
         import ctypes
         carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
         carbon.GetApplicationEventTarget.restype = ctypes.c_void_p
@@ -2659,7 +2944,9 @@ def selftest(app):
         win.hide()
         assert carbon.SendEventToEventTarget(event, carbon.GetApplicationEventTarget()) == 0
         QTest.qWait(100)
-        assert win.isVisible(), "the hotkey opens the picker"
+        assert win.isVisible() and popups == [1], "the hotkey opens the picker, once"
+        win.popup = real_popup
+        stop_hotkey(win)
 
     # O9: the window follows the permission and switches direct paste on and off; it can be switched off at start
     state, paste_stub = [False], win.send_paste
@@ -2722,13 +3009,8 @@ def selftest(app):
     win.settings.setValue("history_size", "abc")
     win.load_settings()
     assert win.max_items == MAX_ITEMS
-    if not MAC:
-        win.hotkey_spec = "v"
-        try:
-            hotkey_pynput(win)
-            raise AssertionError("a hotkey without modifier must be rejected")
-        except ValueError:
-            pass
+    win.hotkey_spec = "v"
+    assert not start_hotkey(win), "a hotkey without modifier must be rejected"
 
     # O3: a second start finds the first one and makes it show its window
     # full path (Windows: own pipe name): a private socket, no clash with a running app

@@ -1,7 +1,8 @@
 # Clipboard - Requirements Specification
 
-Version 2.4, 2026-12-23. Status: agreed. Implementation status as of
-Clipboard 1.4.0. New in 2.4: the macOS hotkey needs no permission, only direct
+Version 2.5, 2026-12-23. Status: agreed. Implementation status as of
+Clipboard 1.5.0. New in 2.5: the settings dialog records the hotkey from the
+keyboard, on macOS too (P1, O1). New in 2.4: the macOS hotkey needs no permission, only direct
 paste does (P7, O9). New in 2.3: Linux terminals get Ctrl+Shift+V (P7, was wish
 W7), paste transformed (P19), open links and files (P20), save an image (P21),
 the macOS permission window (O9), new wishes W11 to W13.
@@ -85,7 +86,7 @@ line; accepted by the author.
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| P1  | A global hotkey opens the picker at the mouse position. Default: Super+V on Linux, Cmd+Shift+V on macOS, Win+Alt+V on Windows (Win+V is the Windows clipboard history, Ctrl+Shift+V and Ctrl+Alt+V are used by Office). Configurable on Linux and Windows. On Windows the picker takes the keyboard focus from the active application. Since 2.0 the setting "Open at" offers "last position": the picker opens where it was closed, with its size; a spot on no screen is moved back onto a screen (Qt) or falls back to the mouse pointer. | Press the hotkey while another application is active; the picker appears at the mouse pointer and typing goes to its search. With "last position": move and resize the picker, close it, open it again; it is in the same place and size. | ✅ ⬜ ✅ (last position 🟡 ⬜ ⬜) |
+| P1  | A global hotkey opens the picker at the mouse position. Default: Super+V on Linux, Cmd+Shift+V on macOS, Win+Alt+V on Windows (Win+V is the Windows clipboard history, Ctrl+Shift+V and Ctrl+Alt+V are used by Office). Configurable on all platforms (macOS since 2.5) by pressing the keys, see O1. On Windows the picker takes the keyboard focus from the active application. Since 2.0 the setting "Open at" offers "last position": the picker opens where it was closed, with its size; a spot on no screen is moved back onto a screen (Qt) or falls back to the mouse pointer. | Press the hotkey while another application is active; the picker appears at the mouse pointer and typing goes to its search. With "last position": move and resize the picker, close it, open it again; it is in the same place and size. | ✅ ⬜ ✅ (last position 🟡 ⬜ ⬜) |
 | P2  | The picker is fully usable by keyboard: typing filters immediately, arrow keys select, Esc (on an empty search, see P14) or a click outside closes; a click on its title bar (to move it) does not. | Operate the picker without touching the mouse. | ✅ ⬜ ⬜ |
 | P3  | Enter performs a direct paste of the selected entry into the previously active application. | With a text editor active: hotkey, select, Enter; the text appears in the editor. | ✅ ⬜ ✅ |
 | P4  | Shift+Enter pastes the entry as plain text without formatting. | Paste a formatted entry into a word processor with Shift+Enter; no formatting arrives. | ✅ ⬜ ⬜ |
@@ -107,8 +108,11 @@ line; accepted by the author.
 | P20 | Open (since 2.3): "Open" (Ctrl/Cmd+O and context menu) opens an entry whose whole text is one `http`, `https` or `mailto` link, or an entry with a single existing file or folder, in the default application. Other protocols are not opened, as they can start programs. Programs and scripts are not opened either (hint). "Show in folder" (file entries) opens the folder, on macOS and Windows with the file selected. | Ctrl+O on a copied web address opens the browser; on a copied PDF the PDF viewer; on a copied `.sh` or `.exe` only a hint shows, Show in folder works. | 🟡 ⬜ ⬜ |
 | P21 | Save image (since 2.3): "Save image as..." (Ctrl/Cmd+S and context menu) saves the image of an entry as PNG. The dialog starts in the Pictures folder with a name from the capture time (`Clipboard-2026-12-22-140500.png`). The saved file is not encrypted (README). | Copy a screenshot, Ctrl+S, Save: the PNG opens in an image viewer. | 🟡 ⬜ ⬜ |
 
-Note P1: the hotkey is configurable on Linux and Windows; on macOS it is fixed
-to Cmd+Shift+V.
+Note P1 and O1 (recording the hotkey): the self-test covers the field with
+simulated key presses (accepted, refused, Esc), pausing, OK, Cancel, reset and
+the fallback to the old hotkey, and on the macOS runner registering another
+hotkey and switching it off. Not covered: real key presses on any platform,
+including what the desktop keeps for itself and the native key code on macOS.
 
 Note P11: covered by the self-test; the manual check on the desktop is open.
 Note P12: self-test checks the row parts and the drawing; light and dark were
@@ -166,7 +170,7 @@ a newer zip. All other Windows checks are open.
 
 | ID  | Requirement | Acceptance check | Status |
 |-----|-------------|------------------|--------|
-| O1  | A settings dialog, opened from the tray menu, sets history size, size limit per entry, hotkey, autostart, skipping passwords (S1) and where the picker opens (P1). Settings are stored in a configuration file in the user's folder. | Change each setting, restart; the values are kept and effective. | ✅ ⬜ ⬜ |
+| O1  | A settings dialog, opened from the tray menu, sets history size, size limit per entry, hotkey, autostart, skipping passwords (S1) and where the picker opens (P1). Settings are stored in a configuration file in the user's folder. The hotkey is recorded (since 2.5): click the field, press the keys, the first usable combination counts, Esc keeps the old one, "Reset to default" sets the standard one. Letters, digits and signs need Ctrl, Alt or Cmd/Win; F1 to F12 also work alone or with Shift. Only the exact combination opens the picker (F4 is not Alt+F4). Refused with a reason: Ctrl/Cmd+C, X, V, on Linux also Ctrl+Shift+C and V. The active hotkey pauses while the dialog is open; the new one applies on OK, and if the system refuses it the old one stays. No warning about shortcuts of other programs. | Change each setting, restart; the values are kept and effective. Record Ctrl+Alt+K (macOS: Cmd+Option+K), OK: it opens the picker, the old hotkey does not. Press Ctrl+V in the field: a reason shows. | ✅ ⬜ ⬜ (recording 🟡 ⬜ ⬜) |
 | O2  | Autostart at login can be switched on and off; the application creates and removes the autostart entry itself (Windows: the value `Clipboard` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`). | Enable, log out and in; the application is running. Disable; it is not. | 🟡 ⬜ ⬜ |
 | O3  | Only one instance runs. Starting a second one opens the window of the running instance. | Start twice; one tray icon, the window comes to the front. | ✅ ⬜ ⬜ |
 | O4  | The log file records start, stop, errors and skipped content, never copied content. Its size is limited by rotation. | Inspect the log after a test session; no copied text is present. | ✅ ⬜ ⬜ |

@@ -1,7 +1,7 @@
 # Clipboard
 
 Clipboard history with a global hotkey for Linux (X11), macOS and Windows 11.
-Version 1.4.0 (encrypted history, snippets with placeholders, filter tabs, edit
+Version 1.5.0 (encrypted history, snippets with placeholders, filter tabs, edit
 and paste, paste transformed, text recognition in images; see
 `REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The macOS
 and Windows packages are built by the release workflow; on a real Windows 11 PC
@@ -32,7 +32,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_1.4.0_all.deb
+sudo apt install ./clipboard_1.5.0_all.deb
 ```
 
 apt also installs the recommended `tesseract-ocr` with German and English data
@@ -71,7 +71,7 @@ history and settings stay in your home folder).
    **Pin to taskbar** (there is no Start menu entry), and tick
    **Start at login** in the settings dialog.
 
-The hotkey is **Win+Alt+V**. Data, settings and log are in
+The hotkey is **Win+Alt+V** (the settings dialog changes it). Data, settings and log are in
 `%APPDATA%\Clipboard`, the key in the Windows Credential Manager, so the folder
 holds only the program.
 
@@ -113,7 +113,7 @@ On macOS 27.3 or later you choose how much Clipboard may do:
   control over the Mac. macOS warns about it and asks for your password.
 
 Details: [Apple Support](https://support.apple.com/en-us/149699). Not yet tested
-on a Mac with version 1.4.0.
+on a Mac since version 1.4.0.
 
 ### macOS: remove the permissions
 
@@ -271,7 +271,7 @@ on All.
 
 | Key / action                          | Effect                                                     |
 |---------------------------------------|------------------------------------------------------------|
-| Super+V (Linux), Cmd+Shift+V (macOS), Win+Alt+V (Windows) | Opens the picker at the mouse pointer (or its last position, see Settings dialog) with an empty search. |
+| Super+V (Linux), Cmd+Shift+V (macOS), Win+Alt+V (Windows), or the hotkey set in the settings dialog | Opens the picker at the mouse pointer (or its last position, see Settings dialog) with an empty search. |
 | Typing                                | Filters the list by text and by name.                      |
 | ✕ in the search field                 | Empties the search: full list, top entry selected. Shown only while there is text. |
 | Up / Down / Page Up / Page Down       | Selects an entry (also while typing in the search).       |
@@ -408,10 +408,25 @@ stores it, Esc cancels. An empty text is refused with a message.
 |-----------------------|----------------------------------------------------------------------|
 | History size          | Unpinned entries kept, 100 to 500. Applies with the next copy.       |
 | Size limit per entry  | 1 to 200 MB, all formats of an entry together. Applies at once.      |
-| Hotkey (Linux, Windows) | pynput syntax, e.g. `<cmd>+v` (Super+V), `<cmd>+<alt>+v` (Win+Alt+V) or `<ctrl>+<alt>+v`; needs at least one of `<ctrl>`, `<alt>`, `<cmd>`, `<shift>`. Applies at once; an invalid hotkey is rejected with a message and the previous one stays. Fixed to Cmd+Shift+V on macOS. |
+| Hotkey                | Click the field and press the keys; the first usable combination counts, Esc keeps the old one. **Reset to default** brings the standard hotkey back. Applies with **OK** (see Changing the hotkey). |
 | Start at login        | Creates or removes the autostart entry (see Usage).                  |
 | Skip passwords from password managers | On by default: content that KeePassXC, 1Password and others mark as secret is not recorded (log line without content). |
 | Open at               | **mouse pointer** (default) or **last position**: the picker opens where it was last closed, with its size. If that spot is on no screen any more (monitor removed), it is moved back onto a screen, or opens at the mouse pointer. |
+
+#### Changing the hotkey
+
+- Letters, digits and signs need Ctrl, Alt or Super/Win (macOS: Control, Option
+  or Cmd), with or without Shift. F1 to F12 also work alone or with Shift.
+- Refused, with the reason below the field: Ctrl/Cmd+C, X and V, on Linux also
+  Ctrl+Shift+C and Ctrl+Shift+V, because Clipboard sends the paste keys itself;
+  the number pad, Space, arrows and other special keys; dead keys such as `^`.
+- The current hotkey pauses while the dialog is open. If the system refuses the
+  new one, a message appears and the old one stays active.
+- Combinations the desktop or another program takes for itself may never reach
+  the field, or trigger both. Clipboard does not check for that.
+- Only the exact combination counts: with F4 as the hotkey, Alt+F4 does not open
+  the picker.
+- Hotkeys typed in with an older version stay valid.
 
 ### Tray menu
 
@@ -452,7 +467,8 @@ only, never the content). It rotates at 1 MB and keeps three old files
 | `paused`       | `true` while recording is paused.                          |
 | `history_size` | Unpinned entries kept, 100 to 500, default 500.            |
 | `max_entry_mb` | Size limit per entry in MB, 1 to 200, default 20.          |
-| `hotkey`       | Linux and Windows, pynput syntax, default `<cmd>+v` (Linux) or `<cmd>+<alt>+v` (Windows). |
+| `hotkey`       | pynput syntax, default `<cmd>+v` (Linux), `<cmd>+<alt>+v` (Windows) or `<cmd>+<shift>+v` (macOS). |
+| `hotkey_keycode` | macOS only: key code of the hotkey, stored together with `hotkey`; without it the default applies. |
 | `skip_secrets` | `true` (default) skips content marked as secret.           |
 | `open_at`      | `mouse` (default) or `last`.                               |
 | `geometry`     | Last position and size of the picker (with `open_at=last`). |
@@ -535,17 +551,23 @@ clipboard anyway.
   without hotkey (log warning); the tray icon still opens the window.
 - Linux: the hotkey is observed, not exclusively grabbed, so the active app
   and the desktop also see Super+V.
+- Linux and Windows: with a non-Latin keyboard layout (e.g. Cyrillic) a recorded
+  hotkey with a letter may not fire; use F1 to F12 there.
 - macOS: hotkey and paste use the system APIs (RegisterEventHotKey, CGEvent) on
   the main thread; pynput crashed there. Clipboard sees only its own hotkey, no
   other keys. Apps that use Cmd+Shift+V themselves (paste and match style) no
-  longer get it while Clipboard runs. Hotkey and paste use the key code of V on QWERTY/QWERTZ
-  layouts.
+  longer get it while Clipboard runs; another hotkey avoids that. The default
+  hotkey and paste use the key code of V on QWERTY/QWERTZ layouts. A recorded
+  hotkey belongs to the key pressed, also after a change of the layout.
 - macOS: the clipboard is polled twice a second, because macOS has no change
   notification for background apps.
 - Windows: hotkey and paste use pynput (keyboard hook and SendInput). Windows
   does not let them reach programs running as administrator: there the hotkey
   does nothing and Enter only puts the entry on the clipboard. Do not run
   Clipboard itself as administrator. Win+V stays the Windows clipboard history.
+- Windows: AltGr counts as Ctrl+Alt. On a German keyboard the hotkey Ctrl+Alt+Q
+  would also open the picker when you type `@`, so avoid Ctrl+Alt with Q, E and
+  other keys that have an AltGr character.
 - Windows: the picker takes the keyboard focus from the active program when it
   opens; when it closes, Windows normally activates that program again, which
   then gets the paste keystroke.
@@ -569,8 +591,8 @@ the self-test; if that fails, the real recognition test is skipped. The tag must
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v1.4.0
-git push origin v1.4.0
+git tag v1.5.0
+git push origin v1.5.0
 ```
 
 Watch the run under **Actions** on GitHub. The scripts also work locally and
