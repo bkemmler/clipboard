@@ -1,7 +1,9 @@
 # Clipboard - Requirements Specification
 
-Version 2.5, 2026-12-23. Status: agreed. Implementation status as of
-Clipboard 1.5.0. New in 2.5: the settings dialog records the hotkey from the
+Version 2.6, 2026-12-23. Status: agreed. Implementation status as of
+Clipboard 1.6.0. New in 2.6: paste several entries together (P22, was wish W11),
+undo delete (P23, was wish W12), input fields in snippets (P24, was wish W13).
+New in 2.5: the settings dialog records the hotkey from the
 keyboard, on macOS too (P1, O1). New in 2.4: the macOS hotkey needs no permission, only direct
 paste does (P7, O9). New in 2.3: Linux terminals get Ctrl+Shift+V (P7, was wish
 W7), paste transformed (P19), open links and files (P20), save an image (P21),
@@ -107,6 +109,9 @@ line; accepted by the author.
 | P19 | Paste transformed (since 2.3): the context submenu "Paste transformed" pastes the text of an entry directly as plain text after one conversion: UPPERCASE, lowercase, Trim whitespace (blanks at both ends of each line, repeated blanks, blank lines at start and end), Join lines (line breaks become blanks; blank lines between paragraphs are kept, hyphenated words are not joined), Format JSON, Minify JSON (both keep numbers, key order and duplicate keys as written). The entry stays unchanged. Invalid JSON: hint, nothing is pasted. No shortcuts. | Right click a text entry, Paste transformed > UPPERCASE: the text arrives in capitals, the entry is unchanged. Format JSON on normal text: a hint, nothing arrives. | 🟡 ⬜ ⬜ |
 | P20 | Open (since 2.3): "Open" (Ctrl/Cmd+O and context menu) opens an entry whose whole text is one `http`, `https` or `mailto` link, or an entry with a single existing file or folder, in the default application. Other protocols are not opened, as they can start programs. Programs and scripts are not opened either (hint). "Show in folder" (file entries) opens the folder, on macOS and Windows with the file selected. | Ctrl+O on a copied web address opens the browser; on a copied PDF the PDF viewer; on a copied `.sh` or `.exe` only a hint shows, Show in folder works. | 🟡 ⬜ ⬜ |
 | P21 | Save image (since 2.3): "Save image as..." (Ctrl/Cmd+S and context menu) saves the image of an entry as PNG. The dialog starts in the Pictures folder with a name from the capture time (`Clipboard-2026-12-22-140500.png`). The saved file is not encrypted (README). | Copy a screenshot, Ctrl+S, Save: the PNG opens in an image viewer. | 🟡 ⬜ ⬜ |
+| P22 | Several entries (since 2.6): Ctrl/Cmd+click selects single entries, Shift+click and Shift+Up/Down ranges, also from the search field. Enter pastes all in the order of selection, joined by one line break, as plain text; a range counts in the direction it was marked. Entries with files only are pasted as one common file list. Images, or files mixed with text: hint, nothing is pasted. Shift+Enter, Paste transformed, Edit and paste, Delete and Pin (at least one not pinned: pin all, else unpin all) apply to the whole selection; rename, open, show in folder, save image and edit snippet work with one entry only (greyed out or hint). The preview shows the joined result. A copy while the picker is open keeps the selection. The pasted text becomes a new entry. No selectable separator, no text mixed with images, no collection across several searches. | Copy A, B, C; Ctrl+click B, then A, Enter: "B", line break, "A" arrives. Mark C to A with Shift+Up from the bottom: C, B, A arrive. Select two file entries, Enter in the file manager: all files are pasted. Select a text and an image, Enter: a hint, nothing arrives. | 🟡 ⬜ ⬜ |
+| P23 | Undo delete (since 2.6): Ctrl/Cmd+Z or "Undo delete" (context menu) brings deleted entries back, several steps, the last first, with name, pin and place; entries deleted together come back together. With nothing to bring back, Ctrl/Cmd+Z undoes typing in the search field. A hint after deleting names the key. The entries are kept in memory only and only until the picker closes; S4 stays (overwritten in the file at once). Clear history is final, automatically removed entries do not come back. The same content copied again meanwhile gives no duplicate. | Delete two entries one after the other, Ctrl+Z twice: both are back in their places. Delete one, close and open the picker, Ctrl+Z: it stays gone. | 🟡 ⬜ ⬜ |
+| P24 | Input fields in snippets (since 2.6): `{input:Name}` or `{input:Name=Default}` asks for one line of text when pasting. One dialog shows all fields, the same name is asked once, also over several selected snippets. Fields may stay empty and are not remembered. Enter pastes, Esc cancels: nothing is pasted, the picker stays open. With Edit and paste the fields come before editing. Inputs are inserted literally; defaults cannot contain braces. No multi-line fields, no choice lists. | Create the snippet "Dear {input:Name}, {input:Topic=offer}. {input:Name}", paste it, type a name: it arrives in both places, with "offer". Again with Esc: nothing arrives, the picker is still open. | 🟡 ⬜ ⬜ |
 
 Note P1 and O1 (recording the hotkey): the self-test covers the field with
 simulated key presses (accepted, refused, Esc), pausing, OK, Cancel, reset and
@@ -148,6 +153,11 @@ Note P7 (terminals), P19 to P21: the self-test covers the window class list, the
 conversions, which links and files may be opened, the menu entries and saving
 to a file. Not covered: reading the class of the real active window and the
 Ctrl+Shift+V keystroke, the real browser, file manager and save dialog.
+Note P22 to P24: the self-test covers selecting with simulated clicks and keys, the
+order, joining, files, refusals, pinning, undo (also after the same content was
+copied again, and the marker check on the file) and the input dialog. Not
+covered: the real mouse and keyboard on any platform, dragging, and pasting a
+joined file list into a file manager.
 Note Windows (all rows): the code paths for hotkey, paste, focus, autostart and
 OCR are written without a Windows machine; only the self-test of the release
 workflow runs on Windows (offscreen, without hotkey, focus and paste). On
@@ -222,9 +232,9 @@ not tested on a Mac yet).
 | W8  | Import and export of snippets (e.g. a text or JSON file). |
 | W9  | Delete unpinned entries automatically after N days (configurable, off by default). |
 | W10 | Recognize the text of images automatically when copied and store it (encrypted), so the search finds text in pictures. |
-| W11 | Select several entries and paste them together. |
-| W12 | Undo the last delete (must fit S4: deleted data is physically removed). |
-| W13 | Snippets with input fields that are asked for when pasting, e.g. `{input:Name}`. |
+| W11 | Moved to P22 in 2.6. |
+| W12 | Moved to P23 in 2.6. |
+| W13 | Moved to P24 in 2.6. |
 
 ## 6. Known limits accepted for version 1
 

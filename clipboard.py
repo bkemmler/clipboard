@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS, Windows 11).
 
-Version: 1.5.0
+Version: 1.6.0
 Changelog:
+  1.6.0  2026-12-23  Several entries at once: Ctrl/Cmd+click, Shift+click and Shift+Up/Down mark them, Enter pastes them
+                     in the order of selection, one per line; files become one file list (P22). Ctrl/Cmd+Z brings
+                     deleted entries back until the picker closes, from memory only (P23). Snippets ask for
+                     {input:Name} and {input:Name=Default} when pasted (P24).
   1.5.0  2026-12-23  The settings dialog records the hotkey: click the field and press the keys, "Reset to default"
                      brings the standard one back; now on macOS too (P1, O1). Ctrl/Cmd+C, X and V are refused, F1 to
                      F12 work without a modifier. Linux: hotkeys with Shift and a digit or sign, or with Alt and
@@ -118,8 +122,8 @@ import time
 import keyring
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from PyQt6.QtCore import (QBuffer, QByteArray, QDir, QEvent, QIODevice, QMimeData, QMimeDatabase, QPoint, QRect,
-                          QSaveFile, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, pyqtSignal)
+from PyQt6.QtCore import (QBuffer, QByteArray, QDir, QEvent, QIODevice, QItemSelectionModel, QMimeData, QMimeDatabase,
+                          QPoint, QRect, QSaveFile, QSettings, QSignalBlocker, QSize, QStandardPaths, Qt, QTimer, QUrl, pyqtSignal)
 from PyQt6.QtGui import (QColor, QCursor, QDesktopServices, QFocusEvent, QFont, QFontMetrics, QIcon, QImage, QKeyEvent,
                          QKeySequence, QPainter, QPalette, QPixmap, QShortcut)
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
@@ -129,7 +133,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabBar, QToolButton,
                              QVBoxLayout, QWidget)
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -161,6 +165,10 @@ MAX_NAME = 100  # characters of an entry name (rename)
 PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V. To turn it on: "
               "tray menu > Permissions..." if MAC else
               "Direct paste is off (see clipboard.log): the entry goes to the clipboard, press Ctrl+V.")
+ITEM_COLUMNS = "id, ts, hash, text, thumb, label, pinned, name, snippet"  # P23: what undo_delete() writes back
+NOT_TOGETHER = "Images cannot be pasted together with other entries, nor files together with text."  # P22
+# P15, P24: what a snippet may contain, e.g. {date} or {input:Name=Default}
+PLACEHOLDER = re.compile(r"\{(?:(date|time|clipboard)|input:[ \t]*([^{}=\s][^{}=\r\n]*)(?:=([^{}\r\n]*))?)\}")
 # P16: filter tabs of the picker and their SQL condition (Pinned includes snippets, Images includes text+image)
 FILTERS = (("All", "1"), ("Pinned", "(pinned=1 OR snippet=1)"), ("Snippets", "snippet=1"), ("Images", "thumb IS NOT NULL"))
 # P7: window classes (lower case) of Linux terminals that paste with Ctrl+Shift+V. Not xterm, urxvt and st: they do not
@@ -496,14 +504,27 @@ def save_snippet(db, text, name, item_id=None, max_bytes=MAX_ENTRY_BYTES):
     return item_id
 
 
-def fill_placeholders(text, clipboard):
-    """P15: {date}, {time} and {clipboard} (the text on the clipboard, empty if none) in a snippet at paste time.
-    Other braces stay as typed. {clipboard} goes last, so braces in the clipboard text are not replaced."""
+def input_fields(texts):
+    """P24: the input fields of snippets as name -> default, each name once (the first default that is not empty)."""
+    fields = {}
+    for text in texts:
+        for _, name, default in PLACEHOLDER.findall(text):
+            if name:
+                fields[name.strip()] = fields.get(name.strip()) or default
+    return fields
+
+
+def fill_placeholders(text, clipboard, inputs=None):
+    """P15: {date}, {time} and {clipboard} (the text on the clipboard, empty if none) in a snippet at paste time,
+    P24: {input:Name} from `inputs`. Other braces stay as typed. One pass, so braces in the values are not replaced."""
     now = time.localtime()
-    for placeholder, value in (("{date}", time.strftime("%Y-%m-%d", now)), ("{time}", time.strftime("%H:%M", now)),
-                               ("{clipboard}", clipboard)):
-        text = text.replace(placeholder, value)
-    return text
+    values = {"date": time.strftime("%Y-%m-%d", now), "time": time.strftime("%H:%M", now), "clipboard": clipboard}
+    return PLACEHOLDER.sub(lambda m: values[m[1]] if m[1] else (inputs or {}).get(m[2].strip(), ""), text)
+
+
+def join_entries(texts):
+    """P22: one line break between the texts; a text that already ends with one gets no second."""
+    return "".join(text if text.endswith("\n") else text + "\n" for text in texts[:-1]) + texts[-1]
 
 
 def trim(text):
@@ -772,6 +793,8 @@ class Window(QWidget):
         super().__init__()
         self.db, self.settings, self.last = db, settings, None
         self.db_path, self.locked, self.notice, self.get_key = db_path, db is None, None, history_key
+        self.order = []  # P22: ids of the selected entries in the order of selection
+        self.deleted = []  # P23: (rows of items, rows of formats) per deletion, still encrypted, until the picker closes
         if self.locked:
             self.unlock()
         self.info = {}  # item id -> (pinned, files missing, snippet) of the rows shown
@@ -796,6 +819,7 @@ class Window(QWidget):
         self.list = QListWidget(uniformItemSizes=True)  # O6: 500 rows of mixed fonts took ~0.3 s to measure
         self.list.setIconSize(QSize(Row.ICON, Row.ICON))
         self.list.setSpacing(1)
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)  # P22
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)  # rename only via F2 / menu
         self.list.setItemDelegate(Row(self))
@@ -825,21 +849,24 @@ class Window(QWidget):
         self.search.installEventFilter(self)
         self.list.installEventFilter(self)
         # No single-click restore: it reorders the list, so the second click of a double-click hit another row.
-        self.list.itemActivated.connect(self.paste)  # double-click (Enter is handled in eventFilter)
-        self.list.currentItemChanged.connect(self.show_preview)
+        # Enter is handled in eventFilter; itemActivated would fire on Ctrl+click where one click activates (KDE)
+        self.list.itemDoubleClicked.connect(self.paste)
+        self.list.itemSelectionChanged.connect(self.selection_changed)
         self.list.customContextMenuRequested.connect(self.context_menu)
         QShortcut(QKeySequence("Esc"), self).activated.connect(self.escape)
-        QShortcut(QKeySequence("Ctrl+P"), self).activated.connect(lambda: self.toggle_pin(self.list.currentItem()))
-        QShortcut(QKeySequence("F2"), self).activated.connect(lambda: self.start_rename(self.list.currentItem()))
+        QShortcut(QKeySequence("Ctrl+P"), self).activated.connect(lambda: self.toggle_pin(self.chosen()))
+        QShortcut(QKeySequence("F2"), self).activated.connect(lambda: self.start_rename(self.single()))
         QShortcut(QKeySequence("Ctrl+N"), self).activated.connect(lambda: self.edit_snippet(None))  # P13
-        QShortcut(QKeySequence("Ctrl+E"), self).activated.connect(lambda: self.edit_and_paste(self.list.currentItem()))
-        QShortcut(QKeySequence("Ctrl+O"), self).activated.connect(lambda: self.open_entry(self.list.currentItem()))  # P20
-        QShortcut(QKeySequence("Ctrl+S"), self).activated.connect(lambda: self.save_image(self.list.currentItem()))  # P21
+        QShortcut(QKeySequence("Ctrl+E"), self).activated.connect(lambda: self.edit_and_paste(self.chosen()))
+        QShortcut(QKeySequence("Ctrl+O"), self).activated.connect(lambda: self.open_entry(self.single()))  # P20
+        QShortcut(QKeySequence("Ctrl+S"), self).activated.connect(lambda: self.save_image(self.single()))  # P21
+        # P23: with the focus in the preview; the search field keeps this key for itself, see eventFilter
+        QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self.undo_delete)
         # P16: next filter; the physical Control key on macOS too (Qt's Meta), Cmd+Tab is the app switcher there
         QShortcut(QKeySequence("Meta+Tab" if MAC else "Ctrl+Tab"), self).activated.connect(
             lambda: self.filter.setCurrentIndex((self.filter.currentIndex() + 1) % self.filter.count()))
         for n in range(1, 10):  # P5; Qt maps Ctrl to Cmd on macOS, Alt is Option there
-            QShortcut(QKeySequence(f"Alt+{n}"), self).activated.connect(lambda n=n: self.paste(self.list.item(n - 1)))
+            QShortcut(QKeySequence(f"Alt+{n}"), self).activated.connect(lambda n=n: self.paste_row(n - 1))
         self.hotkey.connect(self.popup)
         self.ocr_done.connect(self.ocr_finished)
 
@@ -880,17 +907,51 @@ class Window(QWidget):
             return False  # while renaming, Enter and Delete belong to the name editor
         key = event.key()
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.paste(self.list.currentItem(), plain=bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+            self.paste(self.chosen(), plain=bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+            return True
+        if self.deleted and event.matches(QKeySequence.StandardKey.Undo):  # P23; else it undoes typing in the search
+            self.undo_delete()
             return True
         if obj is self.search and key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
-            QApplication.sendEvent(self.list, event)
+            if not event.modifiers() & Qt.KeyboardModifier.ControlModifier:  # would move without selecting, unseen
+                QApplication.sendEvent(self.list, event)
             return True
         # In the search field Delete removes the entry only with the cursor at the end, where it edits nothing.
         if key == Qt.Key.Key_Delete and (obj is self.list or (self.search.cursorPosition() == len(self.search.text())
                                                               and not self.search.hasSelectedText())):
-            self.delete(self.list.currentItem())
+            self.delete(self.chosen())
             return True
         return False
+
+    def selection_changed(self):
+        """P22: keeps the order of selection. What a range adds counts from its start to the row reached last."""
+        rows = sorted(index.row() for index in self.list.selectedIndexes())
+        last = self.chosen() or self.list.currentItem()
+        if not rows and last is not None:  # Ctrl+click on the only selected entry or a click below the list
+            last.setSelected(True)  # comes back here
+            return
+        place = {self.list.item(row).data(ID): row for row in rows}
+        kept = [item_id for item_id in self.order if item_id in place]
+        new = [item_id for item_id in place if item_id not in kept]
+        if kept and new and place[new[-1]] < place[kept[-1]]:  # marked upwards
+            new.reverse()
+        self.order = kept + new
+        self.show_preview()
+
+    def chosen(self):
+        """The row an action on the selection starts from, None if the list is empty. See group()."""
+        return self.find(self.order[-1]) if self.order else None
+
+    def single(self):
+        """chosen() for actions that work with one entry only."""
+        if len(self.order) > 1:
+            self.show_hint("This works with a single entry only.")
+            return None
+        return self.chosen()
+
+    def group(self, item):
+        """P22: ids an action on this row applies to: the whole selection if the row is part of it."""
+        return list(self.order) if item.data(ID) in self.order else [item.data(ID)]
 
     def escape(self):
         """P14: Esc first empties the search (full list, top entry selected), then closes the picker."""
@@ -912,6 +973,7 @@ class Window(QWidget):
 
     def hideEvent(self, event):
         self.ocr_job = None  # P18: a result arriving after the picker closed is dropped
+        self.deleted.clear()  # P23: from here on deleted entries are gone for good
         if self.open_at == "last":  # P1: position and size for the next popup
             self.settings.setValue("geometry", self.saveGeometry())
             self.settings.sync()  # survives a kill or logout
@@ -940,6 +1002,7 @@ class Window(QWidget):
             self.db = self.db or open_db(":memory:", os.urandom(64))
             return
         self.db, self.locked = db, False
+        self.deleted.clear()  # P23: rows of the stand-in list do not belong into the history
 
     def capture(self):
         try:
@@ -951,13 +1014,13 @@ class Window(QWidget):
         if digest and digest != self.last:
             self.last = digest
             if not (self.paused or self.locked):
-                current = self.list.currentItem()
-                self.refresh(select=current.data(ID) if current and self.isVisible() else None)  # keep the choice
+                self.refresh(select=self.order if self.isVisible() else ())  # keep the choice
 
-    def refresh(self, *_, select=None, row=0):
-        """Rebuild the list: pinned block first, then the history, newest first. Selects id `select` or `row`."""
+    def refresh(self, *_, select=(), row=0):
+        """Rebuild the list: pinned block first, then the history, newest first. Selects the ids `select` or `row`."""
         if self.renaming():  # clear() would store the half-typed name; end_rename() catches up
             return
+        blocker = QSignalBlocker(self.list)  # until the end, also after an error; the selection is set there in order
         self.list.clear()
         self.info.clear()
         pattern = self.search.text().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -1008,8 +1071,14 @@ class Window(QWidget):
                 item.setForeground(QColor("gray"))
             self.info[item_id] = (bool(pinned), missing, bool(typed))
             self.list.addItem(item)
-        ids = [self.list.item(i).data(ID) for i in range(self.list.count())]
-        self.list.setCurrentRow(ids.index(select) if select in ids else min(row, self.list.count() - 1))
+        place = {self.list.item(i).data(ID): i for i in range(self.list.count())}
+        self.order = [item_id for item_id in select if item_id in place] or list(place)[:row + 1][-1:]
+        if self.order:
+            self.list.setCurrentRow(place[self.order[-1]])
+        for item_id in self.order:
+            self.list.item(place[item_id]).setSelected(True)
+        blocker.unblock()
+        self.show_preview()
 
     def file_exists(self, path):
         if path not in self.exists:
@@ -1021,13 +1090,20 @@ class Window(QWidget):
         return next((self.list.item(i) for i in range(self.list.count()) if self.list.item(i).data(ID) == item_id),
                     None)
 
-    def show_preview(self, item):
-        """P9: full text, fitted image, file paths, and the stored formats."""
-        if item is None:
-            self.preview_text.clear()
+    def show_preview(self):
+        """P9: full text, fitted image, file paths, and the stored formats. P22: several entries as pasted together."""
+        if len(self.order) != 1:
+            texts, paths = self.contents(self.order)
+            if texts is None:
+                body = NOT_TOGETHER
+            elif paths:
+                body = "\n".join(p + ("" if self.file_exists(p) else "   (missing)") for p in paths)
+            else:
+                body = join_entries([text for _, text in texts]) if texts else ""
+            self.preview_text.setPlainText(body)
             self.preview.setCurrentWidget(self.preview_text)
             return
-        item_id = item.data(ID)
+        item_id = self.order[0]
         text, thumb = self.db.execute("SELECT dect(text), thumb FROM items WHERE id=?", (item_id,)).fetchone()
         formats = dict(self.db.execute("SELECT mime, dec(data) FROM formats WHERE item_id=?", (item_id,)))
         if thumb and "image/png" in formats and text is None:  # with text (e.g. spreadsheet cells) show text + formats
@@ -1066,13 +1142,18 @@ class Window(QWidget):
                    menu.addAction("Paste as plain text"): lambda it: self.paste(it, plain=True)}
         # P17 for text, P18 for images; the entry may have been trimmed away meanwhile
         row = self.db.execute("SELECT text IS NOT NULL, thumb IS NOT NULL FROM items WHERE id=?", (item_id,)).fetchone()
-        image = bool(row and not row[0] and row[1])
+        ids = self.order if item_id in self.order else [item_id]
+        several = len(ids) > 1  # P22
+        image = bool(row and not row[0] and row[1]) and not several
         edit = menu.addAction(("Recognize text and paste..." if image else "Edit and paste...") + "\t" + native("Ctrl+E"))
         edit.setEnabled(bool(row and (row[0] or row[1])))
         actions[edit] = self.edit_and_paste
         transformed = menu.addMenu("Paste transformed")  # P19
         link, paths = self.link_or_files(item_id)
         transformed.setEnabled(bool(row and row[0]) and not paths)  # FILE:///... is of no use
+        if several and self.contents(ids)[0] is None:
+            for action in (*actions, transformed.menuAction()):
+                action.setEnabled(False)
         for title, change in TRANSFORMS:
             actions[transformed.addAction(title)] = lambda it, change=change: self.paste_transformed(it, change)
         if link or paths:  # P20
@@ -1081,27 +1162,33 @@ class Window(QWidget):
             actions[opens] = self.open_entry
         if paths:
             folder = menu.addAction("Show in folder")
-            folder.setEnabled(any(map(self.file_exists, paths)))
+            folder.setEnabled(any(map(self.file_exists, paths)) and not several)
             actions[folder] = lambda it: self.show_files(paths)
         if row and row[1]:
             actions[menu.addAction("Save image as...\t" + native("Ctrl+S"))] = self.save_image  # P21
-        actions[menu.addAction("Unpin" if self.info[item_id][0] else "Pin")] = self.toggle_pin
+        actions[menu.addAction("Unpin" if all(self.info[i][0] for i in ids) else "Pin")] = self.toggle_pin
         actions[menu.addAction("Rename...\tF2")] = self.start_rename
         if self.info[item_id][2]:
             actions[menu.addAction("Edit snippet...")] = self.edit_snippet
         actions[menu.addAction("New snippet...\t" + native("Ctrl+N"))] = lambda it: self.edit_snippet(None)
         actions[menu.addAction("Delete")] = self.delete
+        undo = menu.addAction("Undo delete\t" + native("Ctrl+Z"))  # P23
+        undo.setEnabled(bool(self.deleted))
+        actions[undo] = lambda it: self.undo_delete()
+        for action, work in actions.items() if several else ():
+            if work in (self.open_entry, self.save_image, self.start_rename, self.edit_snippet):
+                action.setEnabled(False)
         return menu, actions
 
     def paste_transformed(self, item, change):
         """P19: pastes the text of an entry as plain text after `change`; the entry itself stays unchanged."""
-        text = self.paste_text(item)
+        text = self.paste_text(self.group(item))
         if text is None:
             return
         try:
             text = change(text)
         except ValueError:  # the message may quote the content, so it is neither shown nor logged (O4)
-            self.show_hint("This entry is not valid JSON, nothing was pasted.")
+            self.show_hint("The text is not valid JSON, nothing was pasted.")
             return
         self.paste(None, text=text)
 
@@ -1175,9 +1262,11 @@ class Window(QWidget):
     def toggle_pin(self, item):
         if item is None:
             return
+        ids = self.group(item)
+        pin = not all(self.info[i][0] for i in ids)  # P22: one that is not pinned yet pins them all
         with self.db:
-            self.db.execute("UPDATE items SET pinned=1-pinned WHERE id=?", (item.data(ID),))
-        self.refresh(select=item.data(ID))
+            self.db.executemany("UPDATE items SET pinned=? WHERE id=?", [(pin, i) for i in ids])
+        self.refresh(select=ids)
 
     def edit_snippet(self, item):
         """P13: dialog for a new snippet (item None) or for editing the snippet `item`."""
@@ -1190,24 +1279,26 @@ class Window(QWidget):
         saved = snippet_dialog(self, item_id)
         if saved is not None:
             log.info("Snippet %d %s", saved, "created" if item_id is None else "edited")  # O4: never the text
-            self.refresh(select=saved)
+            self.refresh(select=[saved])
 
     def edit_and_paste(self, item):
         """P17: edits the text of an entry once and pastes it as plain text; the entry itself stays unchanged.
         P18: an image entry gets its text recognized first (in the background), then the same dialog opens."""
         if item is None or self.ocr_job is not None:  # P18: no second dialog while a recognition runs
             return
-        text = self.paste_text(item)
-        if text is not None:
-            edited = edit_dialog(self, text)
+        ids = self.group(item)
+        texts, _ = self.contents(ids)
+        if texts != [(0, None)]:  # not a single image
+            text = self.paste_text(ids)
+            edited = None if text is None else edit_dialog(self, text)
             if edited is not None:  # no row object: a copy while the dialog was open rebuilt the list
                 self.paste(None, text=edited)
             return
-        png = bytes(load(self.db, item.data(ID)).data("image/png"))
+        png = bytes(load(self.db, ids[0]).data("image/png"))
         if not png:
             self.show_hint("This entry has no text to edit.")
             return
-        self.ocr_job = job = (item.data(ID), time.monotonic())
+        self.ocr_job = job = (ids[0], time.monotonic())
         self.show_hint("Recognizing text...")
 
         def work():
@@ -1261,8 +1352,7 @@ class Window(QWidget):
 
     def end_rename(self):
         """After the editor closed: show the new name and what was copied meanwhile, typing goes to the search."""
-        current = self.list.currentItem()
-        self.refresh(select=current.data(ID) if current else None)
+        self.refresh(select=self.order)
         self.search.setFocus()
 
     def renaming(self):
@@ -1281,20 +1371,59 @@ class Window(QWidget):
             self.db.execute("UPDATE items SET name=enc(?) WHERE id=?", (name, item_id))
         log.info("Entry %d %s", item_id, "renamed" if name else "name removed")  # O4: never the name itself
         if not self.renaming():  # called directly, not from the editor (which refreshes in end_rename)
-            self.refresh(select=item_id)
+            self.refresh(select=[item_id])
 
     def delete(self, item):
+        """P6: removes the entry, P22: or all selected ones. P23: their rows stay in memory for undo_delete()."""
         if item is None:
             return
-        row = self.list.row(item)
+        ids = self.group(item)
+        row = min(self.list.row(self.find(item_id)) for item_id in ids)
+        items, formats = [], []
         with self.db:
-            self.db.execute("DELETE FROM items WHERE id=?", (item.data(ID),))
+            for item_id in ids:
+                items += self.db.execute(f"SELECT {ITEM_COLUMNS} FROM items WHERE id=?", (item_id,))
+                formats += self.db.execute("SELECT item_id, mime, data FROM formats WHERE item_id=?", (item_id,))
+                self.db.execute("DELETE FROM items WHERE id=?", (item_id,))
         self.refresh(row=row)
+        if items:
+            self.deleted.append((items, formats))
+            undo = QKeySequence("Ctrl+Z").toString(QKeySequence.SequenceFormat.NativeText)
+            self.show_hint(f"Entry deleted, {undo} restores it." if len(items) == 1 else
+                           f"{len(items)} entries deleted, {undo} restores them.")
+
+    def undo_delete(self):
+        """P23: brings back what the last delete() removed, with name, pin and place. An entry that was copied again
+        meanwhile stays where it is and gets back the name, the pin and the formats it lacks."""
+        if not self.deleted:
+            return
+        items, formats = self.deleted.pop()
+        ids = {}  # old id -> id now
+        with self.db:
+            for item in items:
+                old_id, _, digest, _, _, _, pinned, name, typed = item
+                again = self.db.execute("SELECT id FROM items WHERE hash=?", (digest,)).fetchone()
+                ids[old_id] = again[0] if again else old_id
+                if again is None:
+                    self.db.execute(f"INSERT INTO items({ITEM_COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?)", item)
+                    continue
+                self.db.execute("UPDATE items SET pinned=max(pinned, ?), name=coalesce(name, ?), "
+                                "snippet=max(snippet, ?) WHERE id=?", (pinned, name, typed, again[0]))
+                if typed:  # P13: a snippet is plain text only
+                    self.db.execute("DELETE FROM formats WHERE item_id=?", again)
+                    self.db.execute("UPDATE items SET thumb=NULL WHERE id=?", again)
+            for old_id, mime, data in formats:
+                self.db.execute("INSERT INTO formats SELECT ?1, ?2, ?3 WHERE NOT EXISTS "
+                                "(SELECT 1 FROM formats WHERE item_id=?1 AND mime=?2) AND NOT EXISTS "
+                                "(SELECT 1 FROM items WHERE id=?1 AND snippet=1)", (ids[old_id], mime, data))
+        self.refresh(select=list(ids.values()))
+        self.show_hint("Entry restored." if len(items) == 1 else f"{len(items)} entries restored.")
 
     def clear_history(self):
         """S3: removes all unpinned entries (the caller asks for confirmation)."""
         with self.db:
             count = self.db.execute("DELETE FROM items WHERE pinned=0").rowcount
+        self.deleted.clear()  # P23: clearing is final, also for what was deleted before
         log.info("History cleared, %d entries removed", count)
         self.refresh()
 
@@ -1305,29 +1434,58 @@ class Window(QWidget):
         self.settings.sync()
         log.info("Recording %s", "paused" if paused else "resumed")
 
-    def paste_text(self, item):
-        """The text an entry pastes (P15: placeholders of a snippet filled in), or None without text."""
-        md = load(self.db, item.data(ID))
-        if not md.hasText():
-            return None
-        if self.info.get(item.data(ID), (False, False, False))[2]:
-            return fill_placeholders(md.text(), QApplication.clipboard().text())
-        return md.text()
+    def contents(self, ids):
+        """P22: ([(snippet, text or None)], file paths) of the entries. Paths only if all of them are files; texts is
+        None if several entries cannot be pasted together (images, or files and text)."""
+        texts, paths, files = [], [], 0
+        for item_id in ids:
+            row = self.db.execute("SELECT snippet, dect(text), (SELECT dec(data) FROM formats WHERE item_id=items.id "
+                                  "AND mime='text/uri-list') FROM items WHERE id=?", (item_id,)).fetchone()
+            if row is None:  # trimmed away meanwhile
+                continue
+            own = local_paths(row[2]) if row[2] is not None else []
+            texts.append((row[0], row[1] if row[1] is not None or not own else "\n".join(own)))
+            paths += own
+            files += bool(own)
+        if len(ids) > 1 and (files not in (0, len(texts)) or any(text is None for _, text in texts)):
+            return None, []
+        return texts, list(dict.fromkeys(paths))
 
-    def restore(self, item, plain=False, text=None):
-        """Puts an entry on the clipboard; `text` instead pastes that plain text (W6: edited before pasting)."""
+    def paste_text(self, ids):
+        """The text these entries paste, joined (P22), with the placeholders of snippets filled in (P15). None if
+        there is none, or the user cancelled the dialog for the input fields (P24)."""
+        texts, _ = self.contents(ids)
+        if texts is None:
+            self.show_hint(NOT_TOGETHER)
+        if not texts or texts[0][1] is None:
+            return None
+        inputs = input_fields(text for typed, text in texts if typed)
+        if inputs:
+            inputs = input_dialog(self, inputs)
+            if inputs is None:
+                return None
+        clip = QApplication.clipboard().text()
+        return join_entries([fill_placeholders(text, clip, inputs) if typed else text for typed, text in texts])
+
+    def restore(self, item, plain=False, text=None, files=()):
+        """Puts an entry on the clipboard; `text` instead pastes that plain text (P17: edited before pasting; P15:
+        built from a snippet; P22: from several entries), `files` that list of files (P22)."""
         try:
             clip = QApplication.clipboard().mimeData()
             # S1: text built from a secret clipboard ({clipboard}, edited) keeps its password-manager marks
             secrets = {name: clip.data(name) for name in (clip.formats() if clip else ())
                        if any(marker in name for marker in SECRET_MARKERS + (OPT_OUT,))}
-            md = load(self.db, item.data(ID)) if text is None else QMimeData()
+            md = load(self.db, item.data(ID)) if text is None and not files else QMimeData()
             built = text is not None
             if built:
                 md.setText(text)
-            elif self.info.get(item.data(ID), (False, False, False))[2] and md.hasText():  # P15: snippet
-                md.setText(fill_placeholders(md.text(), QApplication.clipboard().text()))
-                built = True
+            elif files:
+                urls = [QUrl.fromLocalFile(path) for path in files]
+                md.setUrls(urls)
+                md.setText("\n".join(files))
+                if not (MAC or WIN):  # Nemo and Nautilus read this; always "copy", a stored "cut" would move the files
+                    md.setData("x-special/gnome-copied-files",
+                               b"\n".join([b"copy"] + [url.toEncoded().data() for url in urls]))
             if plain and md.hasText():  # P4; entries without text are pasted unchanged
                 text = md.text()
                 md = QMimeData()
@@ -1339,20 +1497,36 @@ class Window(QWidget):
             log.exception("Restoring an entry failed")
 
     def paste(self, item, plain=False, text=None):
-        """Direct paste: entry (or the edited `text`, then item may be None) to the clipboard, give focus back, send
-        the paste keystroke."""
+        """Direct paste: entry (P22: or all selected ones; or the edited `text`, then item may be None) to the
+        clipboard, give focus back, send the paste keystroke."""
         if item is None and text is None:
             return
-        if text is None and self.info.get(item.data(ID), (False, False))[1]:
-            self.hint.setText("The files of this entry no longer exist, it cannot be pasted.")  # H4
-            self.hint.show()
-            return
-        self.restore(item, plain, text)
+        files = []
+        if text is None:
+            ids = self.group(item)
+            if any(self.info.get(item_id, (False, False))[1] for item_id in ids):
+                self.show_hint("The files of this entry no longer exist, it cannot be pasted." if len(ids) == 1 else
+                               "Files of the selected entries no longer exist, nothing was pasted.")  # H4
+                return
+            texts, files = self.contents(ids)
+            if len(ids) == 1:
+                files = []  # one entry is pasted with all its stored formats
+            if texts is None or len(ids) > 1 and (plain or not files) or any(typed for typed, _ in texts):
+                text, files = self.paste_text(ids), []
+                if text is None:  # cannot be pasted together, or cancelled
+                    return
+        self.restore(item, plain, text, files)
         self.hide()
         if ns_app():
             ns_app().hide_(None)  # macOS only returns focus to the previous app when this app hides
         if self.send_paste:
             QTimer.singleShot(PASTE_DELAY_MS, self.send_keystroke)
+
+    def paste_row(self, row):
+        """P5: Alt+n pastes that one entry, whatever is selected."""
+        if row < self.list.count():
+            self.list.setCurrentRow(row, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            self.paste(self.list.item(row))
 
     def send_keystroke(self):
         try:
@@ -1914,6 +2088,29 @@ def edit_dialog(win, text):
     return editor.toPlainText() if dialog.exec() else None
 
 
+def input_dialog(win, fields):
+    """P24: asks for the input fields (name -> default). Returns name -> typed text (Enter) or None (Esc)."""
+    dialog = QDialog(win)
+    dialog.setWindowTitle("Fill in snippet")
+    dialog.setMinimumWidth(400)
+    form = QFormLayout(dialog)
+    edits = {}
+    for name, default in fields.items():
+        edits[name] = QLineEdit(default, accessibleName=name)
+        form.addRow(QLabel(name, textFormat=Qt.TextFormat.PlainText), edits[name])
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+    paste = QPushButton("Paste")
+    buttons.addButton(paste, QDialogButtonBox.ButtonRole.AcceptRole)
+    paste.setDefault(True)  # Enter in a field
+    form.addRow(buttons)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)  # Esc too
+    first = next(iter(edits.values()))
+    first.setFocus()
+    first.selectAll()
+    return {name: edit.text() for name, edit in edits.items()} if dialog.exec() else None
+
+
 def settings_dialog(win):
     """O1: history size, size limit, hotkey and autostart. Values apply at once and are kept in settings.ini."""
     def store_hotkey(spec, code):
@@ -2207,7 +2404,7 @@ def selftest(app):
     # P14: the ✕ in the search field and the first Esc empty the search, Esc on an empty search closes
     assert QTest.qWaitForWindowActive(win, 1000)
     win.search.setText("o")
-    win.list.setCurrentRow(win.list.count() - 1)
+    win.refresh(row=win.list.count() - 1)
     shown = lambda: [b for b in win.search.findChildren(QToolButton) if b.isVisible()]  # Qt's own ✕ button
     assert len(shown()) == 1, "the ✕ shows while the search has text"
     QTest.mouseClick(shown()[0], Qt.MouseButton.LeftButton)
@@ -2246,7 +2443,7 @@ def selftest(app):
 
     # A clipboard change while the picker is open keeps the selection
     win.popup()
-    win.list.setCurrentRow(2)
+    win.refresh(row=2)
     chosen = label(2)
     copy(text_md("from another app"))
     assert label(win.list.currentRow()) == chosen, "selection must survive a list rebuild"
@@ -2268,8 +2465,7 @@ def selftest(app):
     assert pasted == before and not win.hint.isHidden(), "missing file must not be pasted"
 
     # H1/H3: pinned entries stay on top and do not count towards the history size
-    win.refresh()
-    win.list.setCurrentRow(count() - 1)
+    win.refresh(row=count() - 1)
     pinned_label = label(count() - 1)
     win.toggle_pin(win.list.currentItem())
     assert top() == pinned_label and win.info[win.list.item(0).data(ID)][0], "pinned entry must be on top"
@@ -2684,7 +2880,7 @@ def selftest(app):
     assert win.filter.currentIndex() == 0 and win.list.count() == count(), "a new popup shows all"
 
     # P17: Ctrl+E edits the text once and pastes it as plain text; the entry stays unchanged, Esc pastes nothing
-    win.list.setCurrentRow(shown_ids().index(stamp))
+    win.refresh(select=[stamp])
     edits = []
 
     def edit_once(text, accept=True):
@@ -2712,7 +2908,7 @@ def selftest(app):
     global OCR_TIMEOUT
     assert tidy_ocr("\n Line 1  \n\n\n\nLine 2 \nwrap-\nped\n\f\n") == " Line 1\n\nLine 2\nwrap-\nped", "OCR tidy-up"
     picture_id = db.execute("SELECT id FROM items WHERE thumb IS NOT NULL AND text IS NULL").fetchone()[0]
-    win.list.setCurrentRow(shown_ids().index(picture_id))
+    win.refresh(select=[picture_id])
     calls, gate = [], threading.Event()
 
     def engine(result, wait=False):
@@ -2881,7 +3077,7 @@ def selftest(app):
         link_id = newest()
         win.popup()
         assert named(win.entry_menu(link_id)[0])["Open"].isEnabled()
-        win.list.setCurrentItem(win.find(link_id))
+        win.refresh(select=[link_id])
         win.activateWindow()
         assert QTest.qWaitForWindowActive(win, 1000)
         key(Qt.Key.Key_O, Qt.KeyboardModifier.ControlModifier)
@@ -2922,6 +3118,218 @@ def selftest(app):
     assert names[0].startswith("Clipboard-20") and names[0].endswith(".png"), names
     win.save_image(win.find(mixed))
     assert "no image" in win.hint.text()
+
+    # P22: several entries, marked from the search field and with the mouse, are pasted in the order of selection
+    Ctrl, Shift = Qt.KeyboardModifier.ControlModifier, Qt.KeyboardModifier.ShiftModifier
+    with db:
+        db.execute("DELETE FROM items")
+
+    def click(row, mods=Qt.KeyboardModifier.NoModifier):
+        QTest.mouseClick(win.list.viewport(), Qt.MouseButton.LeftButton, mods,
+                         win.list.visualItemRect(win.list.item(row)).center())
+
+    def show_picker():
+        win.popup()
+        assert QTest.qWaitForWindowActive(win, 1000)
+
+    def settle():
+        QTest.qWait(PASTE_DELAY_MS + 200)
+        return pasted[-1]
+    entry = {}
+    for text in ("D", "C\n", "B", "A"):  # A is on top
+        copy(text_md(text, **{"text/html": b"<b>x</b>"}))
+        entry[text.strip()] = newest()
+    letters = lambda: "".join(next(k for k, v in entry.items() if v == i) for i in win.order)
+    show_picker()
+    key(Qt.Key.Key_Down, Shift)
+    assert letters() == "AB", "Shift+Down right after opening starts at the selected top entry"
+    key(Qt.Key.Key_Down, Shift)
+    key(Qt.Key.Key_Down, Shift)
+    key(Qt.Key.Key_Up, Shift)
+    assert letters() == "ABC" and win.preview_text.toPlainText() == "A\nB\nC\n", "the preview shows the result"
+    click(2)
+    assert letters() == "C", "a click without modifier selects one entry again"
+    key(Qt.Key.Key_Up, Shift)
+    key(Qt.Key.Key_Up, Shift)
+    assert letters() == "CBA", "a range marked upwards runs from the bottom to the top"
+    click(3)
+    click(1, Shift)
+    assert letters() == "DCB", "Shift+click counts from the first click"
+    click(3)
+    click(0, Ctrl)
+    click(2, Ctrl)
+    click(1, Ctrl)
+    click(0, Ctrl)
+    assert letters() == "DCB", "Ctrl+click adds and removes"
+    click(0)
+    click(3, Ctrl)
+    click(1, Shift)
+    assert letters() == "ADCB", "a range after Ctrl+click keeps what was selected before in front"
+    click(0)
+    click(2, Ctrl)
+    click(2, Ctrl)
+    win.list.clearSelection()  # a click below the list
+    assert letters() == "A" and win.list.item(0).isSelected(), "the deselected entry must not come back"
+    click(3)
+    click(2, Ctrl)
+    click(1, Ctrl)
+    copy(text_md("meanwhile"))
+    assert letters() == "DCB" and len(win.list.selectedItems()) == 3, "a copy keeps the selection and its order"
+    key(Qt.Key.Key_Return)
+    assert settle() == "D\nC\nB" and not cb.mimeData().hasHtml() and not win.isVisible(), "one line break each"
+    assert count("dect(text)='D' || char(10) || 'C' || char(10) || 'B'") == 1, "the result is a new entry"
+    show_picker()
+    click(win.list.row(win.find(entry["A"])))
+    click(win.list.row(win.find(entry["A"])), Ctrl)
+    assert letters() == "A", "the last selected entry stays selected"
+    click(win.list.row(win.find(entry["D"])), Ctrl)
+    menu, actions = win.entry_menu(entry["D"])
+    usable = lambda menu: {title for title, action in named(menu).items() if action.isEnabled()}
+    assert usable(menu) == {"Paste", "Paste as plain text", "Edit and paste...", "Paste transformed", "Pin",
+                            "New snippet...", "Delete"}, usable(menu)
+    for shortcut in (Qt.Key.Key_O, Qt.Key.Key_S):
+        win.hint.clear()
+        key(shortcut, Ctrl)
+        assert "single entry" in win.hint.text() and win.isVisible()
+    actions[named(named(menu)["Paste transformed"].menu())["lowercase"]](win.find(entry["A"]))
+    assert settle() == "a\nd"
+    show_picker()
+    win.refresh(select=[entry["B"]])
+    win.toggle_pin(win.chosen())
+    click(win.list.row(win.find(entry["C"])), Ctrl)
+    key(Qt.Key.Key_P, Ctrl)
+    assert letters() == "BC" and win.info[entry["B"]][0] and win.info[entry["C"]][0], "one unpinned: pin them all"
+    key(Qt.Key.Key_P, Ctrl)
+    assert letters() == "BC" and count("pinned=1") == 0, "all pinned: unpin them all"
+    QTimer.singleShot(100, lambda: edit_once("both edited"))
+    key(Qt.Key.Key_E, Ctrl)
+    assert settle() == "both edited" and edits[-1] == "B\nC\n"
+    show_picker()
+    win.refresh(select=[entry["C"]])
+    click(win.list.row(win.find(entry["D"])), Ctrl)
+    pastes = len(pasted)
+    key(Qt.Key.Key_1, Qt.KeyboardModifier.AltModifier)
+    assert settle() == "both edited" and len(pasted) == pastes + 1, "Alt+1 pastes that entry only"
+    # files become one list, without a stored "cut"; images and mixtures are refused with a hint
+    note, tool = file_entry("note.txt"), file_entry("tool.SH", "note.txt")
+    picture = QMimeData()  # the clipboard owned and deleted the last one
+    picture.setImageData(img)
+    copy(picture)
+    picture_id = newest()
+    show_picker()
+    win.refresh(select=[tool, note])
+    assert win.preview_text.toPlainText().splitlines() == [
+        QDir.toNativeSeparators(os.path.join(tmp.name, n)) for n in ("tool.SH", "note.txt")], "each file once"
+    key(Qt.Key.Key_Return)
+    settle()
+    assert [os.path.basename(u.toLocalFile()) for u in cb.mimeData().urls()] == ["tool.SH", "note.txt"]
+    if not (MAC or WIN):
+        assert bytes(cb.mimeData().data("x-special/gnome-copied-files")).startswith(b"copy\nfile:///")
+    show_picker()
+    before = list(pasted)
+    for mixture in ([note, entry["A"]], [picture_id, entry["A"]], [picture_id, note]):
+        win.refresh(select=mixture)
+        assert win.preview_text.toPlainText() == NOT_TOGETHER
+        assert "Paste" not in usable(win.entry_menu(mixture[0])[0]) and "Delete" in usable(win.entry_menu(mixture[0])[0])
+        for action in (lambda: key(Qt.Key.Key_Return), lambda: key(Qt.Key.Key_Return, Shift), lambda: key(Qt.Key.Key_E, Ctrl)):
+            win.hint.clear()
+            action()
+            assert win.hint.text() == NOT_TOGETHER and win.isVisible() and win.ocr_job is None
+    QTest.qWait(PASTE_DELAY_MS + 50)
+    assert pasted == before, "nothing pasted"
+
+    # P23: Ctrl+Z brings deleted entries back step by step, with name, pin, formats and place, until the picker closes
+    rows = lambda: (db.execute(f"SELECT {ITEM_COLUMNS} FROM items ORDER BY id").fetchall(),
+                    sorted(db.execute("SELECT item_id, mime, data FROM formats").fetchall()))
+    win.rename(entry["A"], "Name of A")
+    win.refresh(select=[entry["A"]])
+    win.toggle_pin(win.chosen())
+    before, places = rows(), shown_ids()
+    key(Qt.Key.Key_Delete)
+    assert "restores it" in win.hint.text()
+    win.refresh(select=[entry["D"], entry["B"], picture_id])
+    key(Qt.Key.Key_Delete)
+    assert count() == len(places) - 4 and "3 entries" in win.hint.text()
+    assert not {entry["A"], entry["B"], entry["D"], picture_id} & {i for (i,) in db.execute("SELECT id FROM items")}
+    key(Qt.Key.Key_Z, Ctrl)
+    assert count() == len(places) - 1 and win.order == [entry["D"], entry["B"], picture_id], "deleted together, back together"
+    assert named(win.entry_menu(entry["D"])[0])["Undo delete"].isEnabled()
+    key(Qt.Key.Key_Z, Ctrl)
+    assert rows() == before and shown_ids() == places, "everything is as it was"
+    assert not win.deleted and not named(win.entry_menu(entry["D"])[0])["Undo delete"].isEnabled()
+    QTest.keyClicks(win.search, "x")
+    key(Qt.Key.Key_Z, Ctrl)
+    assert win.search.text() == "" and rows() == before, "nothing to restore: undo typing as before"
+    win.delete(win.find(entry["A"]))  # copied again meanwhile, without the HTML: no duplicate, name and pin come back
+    copy(text_md("A"))
+    win.undo_delete()
+    again = db.execute("SELECT id, pinned, dect(name) FROM items WHERE dect(text)='A'").fetchall()
+    assert len(again) == 1 and again[0][1:] == (1, "Name of A") and load(db, again[0][0]).html() == "<b>x</b>", again
+    copy(text_md("turned", **{"text/html": b"<b>x</b>"}))
+    win.delete(win.find(newest()))
+    turned = save_snippet(db, "turned", "")
+    win.undo_delete()
+    assert load(db, turned).formats() == ["text/plain"] and count("dect(text)='turned'") == 1, "snippets stay plain"
+    win.delete(win.find(turned))
+    win.delete(win.find(entry["B"]))
+    win.hide()
+    show_picker()
+    key(Qt.Key.Key_Z, Ctrl)
+    assert not win.deleted and win.find(entry["B"]) is None, "closing the picker makes the deletion final"
+    win.delete(win.find(entry["D"]))
+    win.clear_history()
+    win.undo_delete()
+    assert win.find(entry["D"]) is None, "clear history is final"
+    disk_path = os.path.join(tmp.name, "undo.db")  # S4 stays: overwritten in the file at once
+    disk = Window(open_db(disk_path, secret), win.settings)
+    with disk.db:
+        disk.db.execute("INSERT INTO items(ts, hash, text) VALUES(1, 'x', ?)", (b"undo marker" * 9,))
+    with open(disk_path, "rb") as f:
+        assert b"undo marker" in f.read()
+    disk.refresh()
+    disk.delete(disk.find(disk.db.execute("SELECT id FROM items WHERE hash='x'").fetchone()[0]))
+    with open(disk_path, "rb") as f:
+        assert b"undo marker" not in f.read() and disk.deleted, "gone from the file, kept in memory"
+    disk.db.close()
+    cb.dataChanged.disconnect(disk.capture)
+
+    # P24: input fields of snippets are asked once per name and inserted literally
+    assert input_fields(["{input:A} {input: B =b=c} {input:A=a}", "{input:} {input: } {input:x{y}} {Input:C}"]) == {
+        "A": "a", "B": "b=c"}
+    asked = []
+
+    def answer(*texts, accept=True):
+        dialog = app.activeModalWidget()
+        fields = dialog.findChildren(QLineEdit)
+        asked.append([(f.accessibleName(), f.text()) for f in fields])
+        for field, text in zip(fields, texts):
+            field.setText(text)
+        QTest.keyClick(fields[-1], Qt.Key.Key_Return if accept else Qt.Key.Key_Escape)
+    letter = save_snippet(db, "Dear {input:Name},\nsee {input:Topic=the offer}. {input:Name} {odd}", "Letter")
+    short = save_snippet(db, "{input:Name}/{clipboard}", "Short")
+    copy(text_md("clip {input:Name}"))
+    show_picker()
+    win.refresh(select=[letter])
+    QTimer.singleShot(100, lambda: answer("no", accept=False))
+    key(Qt.Key.Key_Return)
+    assert win.isVisible() and asked == [[("Name", ""), ("Topic", "the offer")]], asked
+    QTimer.singleShot(100, lambda: answer("{date}"))
+    key(Qt.Key.Key_Return)
+    assert settle() == "Dear {date},\nsee the offer. {date} {odd}", "typed braces stay as they are"
+    show_picker()
+    win.refresh(select=[short, letter])
+    copy(text_md("clip {input:Name}"))
+    QTimer.singleShot(100, lambda: answer("Jo", ""))
+    key(Qt.Key.Key_Return)
+    assert settle() == "Jo/clip {input:Name}\nDear Jo,\nsee . Jo {odd}" and len(asked) == 3, "one dialog for all"
+    assert asked[-1] == [("Name", ""), ("Topic", "the offer")], "inputs are not remembered"
+    show_picker()
+    win.refresh(select=[short])
+    copy(text_md("clip"))
+    QTimer.singleShot(100, lambda: (QTimer.singleShot(200, lambda: edit_once("done")), answer("Jo")))
+    key(Qt.Key.Key_E, Ctrl)
+    assert settle() == "done" and edits[-1] == "Jo/clip", "the fields come before editing"
+    assert load(db, short).text() == "{input:Name}/{clipboard}", "the snippet is unchanged"
 
     # P1 macOS: the system accepts the hotkey without a permission, and its event opens the picker
     if MAC:
@@ -2977,9 +3385,8 @@ def selftest(app):
         del sys.frozen
         sys.executable = real_executable
     win.hide()
-    entries = count()
     win.clear_history()
-    assert count("snippet=1") == 5, "clear history keeps snippets"
+    assert count("snippet=1") == 2 and count("pinned=0") == 0, "clear history keeps snippets"
     win.hide()
 
     # O2: autostart entry is created with this script and removed again (temp path or registry key, real login

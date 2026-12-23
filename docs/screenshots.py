@@ -63,10 +63,10 @@ def main():
     win.resize(900, 560)
     win.show()
     app.processEvents()
-    win.list.setCurrentRow(row("def greet(name):"))
+    win.refresh(row=row("def greet(name):"))
     app.processEvents()
     assert win.grab().save(os.path.join(HERE, "picker.png"))
-    win.list.setCurrentRow(row("Image"))
+    win.refresh(row=row("Image"))
     app.processEvents()
     assert win.grab().save(os.path.join(HERE, "picker-image.png"))
 

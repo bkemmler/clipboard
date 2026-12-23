@@ -1,9 +1,9 @@
 # Clipboard
 
 Clipboard history with a global hotkey for Linux (X11), macOS and Windows 11.
-Version 1.5.0 (encrypted history, snippets with placeholders, filter tabs, edit
-and paste, paste transformed, text recognition in images; see
-`REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The macOS
+Version 1.6.0 (encrypted history, snippets with placeholders and input fields,
+filter tabs, paste several entries, undo delete, edit and paste, paste
+transformed, text recognition in images; see `REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The macOS
 and Windows packages are built by the release workflow; on a real Windows 11 PC
 only the basic functions (start, copy, hotkey, paste) are tested so far.
 
@@ -32,7 +32,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_1.5.0_all.deb
+sudo apt install ./clipboard_1.6.0_all.deb
 ```
 
 apt also installs the recommended `tesseract-ocr` with German and English data
@@ -275,6 +275,7 @@ on All.
 | Typing                                | Filters the list by text and by name.                      |
 | ✕ in the search field                 | Empties the search: full list, top entry selected. Shown only while there is text. |
 | Up / Down / Page Up / Page Down       | Selects an entry (also while typing in the search).       |
+| Ctrl+click (Cmd+click on macOS), Shift+click, Shift+Up / Down | Selects several entries (see Paste several entries). |
 | Enter, double-click                   | Pastes the entry into the previously active app.           |
 | Shift+Enter                           | Pastes the entry as plain text (without formatting).       |
 | Alt+1 ... Alt+9 (Option on macOS)     | Pastes the entry at that position.                         |
@@ -286,7 +287,8 @@ on All.
 | Ctrl+Tab (also Ctrl on macOS)         | Next filter tab.                                           |
 | F2                                    | Renames the entry in its line: Enter saves, Esc cancels. Up to 100 characters, one line. An empty name shows the start of the content again. |
 | Delete                                | Deletes the entry. In the search field only when the cursor is at the end of the text. |
-| Right click                           | Menu: Paste, Paste as plain text, Edit and paste (Recognize text and paste on images), Paste transformed, Open (links and files), Show in folder (files), Save image as (images), Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete. |
+| Ctrl+Z (Cmd+Z on macOS)               | Brings deleted entries back (see Undo delete). With nothing to bring back, it undoes typing in the search field. |
+| Right click                           | Menu: Paste, Paste as plain text, Edit and paste (Recognize text and paste on images), Paste transformed, Open (links and files), Show in folder (files), Save image as (images), Pin/Unpin, Rename, Edit snippet (snippets only), New snippet, Delete, Undo delete. |
 | Esc                                   | Empties the search if it has text, otherwise hides the picker. |
 | Click outside                         | Hides the picker. A click on its title bar (to move it) does not. |
 
@@ -302,6 +304,38 @@ A name only changes how the entry is shown; pasting always uses the copied
 content. Leaving the name field (arrow keys, Tab, a click elsewhere) also saves
 the name; only Esc discards it. Copying the same content again keeps the name. A name does not protect
 the entry from being removed when the history is full; pin it for that.
+
+### Paste several entries
+
+Select them with Ctrl+click (Cmd+click on macOS), or a range with Shift+click or
+Shift+Up / Down, also while the cursor is in the search field. Enter pastes them
+all as plain text, one line break between them.
+
+- They are pasted in the order you selected them. A range counts in the
+  direction you marked it: from bottom to top, the bottom one comes first. The
+  preview shows the result before you paste.
+- Entries with copied files are pasted together as one list of files.
+- Images cannot be pasted together with other entries, nor files together with
+  text: a hint is shown and nothing is pasted.
+- Shift+Enter, Paste transformed, Edit and paste, Delete and Pin apply to the
+  whole selection, too. If at least one entry is not pinned, all get pinned,
+  otherwise all are unpinned. Rename, Open, Show in folder, Save image and Edit
+  snippet work with a single entry only. Alt+1 to 9 paste just that entry.
+- The pasted text becomes a new history entry, like any copy.
+- Changing the search or the filter starts a new selection. Something copied
+  while the picker is open keeps it, but Shift+Up / Down can then only extend
+  the range, not shrink it.
+
+### Undo delete
+
+Ctrl+Z (Cmd+Z) or **Undo delete** in the context menu brings back what was
+deleted, the last deletion first, with name, pin and place. Entries deleted
+together come back together.
+
+This works only until the picker closes. The deleted entries are kept in memory
+for it; in the history file they are overwritten at once. **Clear history** in
+the tray menu cannot be undone, and entries that dropped out of a full history
+do not come back.
 
 ### Paste transformed
 
@@ -397,6 +431,13 @@ stores it, Esc cancels. An empty text is refused with a message.
   the clipboard, empty if there is none). Other text in braces stays as typed.
   The preview shows the snippet with its placeholders; Edit and paste shows
   them filled in. The pasted text becomes a new history entry like any copy.
+- Input fields: `{input:Name}` asks for a value when the snippet is pasted,
+  `{input:Name=Default}` suggests one. Example:
+  `Dear {input:Name}, your ticket {input:Ticket=none} is done.` One dialog shows
+  all fields; the same name is asked once and filled in everywhere, also over
+  several selected snippets. Enter pastes, Esc cancels and pastes nothing.
+  Fields may stay empty, have one line, and are not remembered. A default cannot
+  contain braces. What you type is inserted as it is, even `{date}`.
 - Not supported: abbreviations that expand while typing, a cursor
   placeholder, formatted text or images in a snippet, import and export.
 
@@ -480,7 +521,8 @@ to the default (log warning). Edit the file only with the app stopped.
 At every start the folder is set to access for the current user only (700) and
 the database file to 600, also with `--db` (Windows ignores this; there
 `%APPDATA%` is protected by the permissions of your user profile). Deleted entries are overwritten in
-the file (SQLite `secure_delete`). Databases of older versions are upgraded
+the file (SQLite `secure_delete`); for Undo delete they stay in memory until the
+picker closes. Databases of older versions are upgraded
 automatically. The database of the predecessor ClipHistory 0.1.0
 (`.../ClipHistory/`) is not taken over.
 
@@ -591,8 +633,8 @@ the self-test; if that fails, the real recognition test is skipped. The tag must
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v1.5.0
-git push origin v1.5.0
+git tag v1.6.0
+git push origin v1.6.0
 ```
 
 Watch the run under **Actions** on GitHub. The scripts also work locally and
