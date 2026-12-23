@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Clipboard - clipboard history with global hotkey (Linux/X11, macOS, Windows 11).
 
-Version: 1.3.0
+Version: 1.4.0
 Changelog:
+  1.4.0  2026-12-23  macOS: the hotkey is registered with the system (RegisterEventHotKey) instead of reading the
+                     keyboard, so it needs no permission; Input Monitoring is no longer used. Only direct paste needs
+                     one, which macOS 27.3 moved to "System & App Protection Override": the permission window names
+                     the right list and can be switched off at start (O9).
   1.3.0  2026-12-22  Linux terminals get Ctrl+Shift+V instead of Ctrl+V, recognized by their window class (P7).
                      "Paste transformed" in the context menu: upper/lower case, trim, join lines, format and minify
                      JSON (P19). "Open" (Ctrl/Cmd+O) for a web or mail link or a single file, "Show in folder";
@@ -120,7 +124,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabBar, QToolButton,
                              QVBoxLayout, QWidget)
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -135,14 +139,16 @@ WIN_TRANSIENT = ("Ole Private Data", "Object Descriptor", "Link Source", "Link S
                  "Embed Source", "Preferred DropEffect", OPT_OUT)
 MAC = sys.platform == "darwin"
 WIN = sys.platform == "win32"
-# Display text; on Linux and Windows also the pynput syntax (<cmd> = Super/Windows key). macOS checks it in
+# Display text; on Linux and Windows also the pynput syntax (<cmd> = Super/Windows key). macOS: fixed in
 # hotkey_mac(). Windows: Win+V is the system's own history, Ctrl+Shift+V and Ctrl+Alt+V are taken by Office.
 HOTKEY = "<cmd>+<shift>+v" if MAC else "<cmd>+<alt>+v" if WIN else "<cmd>+v"
 # shortcut: fixed wait for the previous app to regain focus, make it a setting if slow machines miss pastes
 PASTE_DELAY_MS = 150
+# shortcut: key code 9 is the V key on QWERTY/QWERTZ, map it via the layout for Dvorak & co.
+MAC_KEY_V = 9
 MAX_NAME = 100  # characters of an entry name (rename)
-PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V. To turn it on, allow "
-              "Accessibility and Input Monitoring: tray menu > Permissions..." if MAC else
+PASTE_HINT = ("Direct paste is off: the entry goes to the clipboard, press Cmd+V. To turn it on: "
+              "tray menu > Permissions..." if MAC else
               "Direct paste is off (see clipboard.log): the entry goes to the clipboard, press Ctrl+V.")
 # P16: filter tabs of the picker and their SQL condition (Pinned includes snippets, Images includes text+image)
 FILTERS = (("All", "1"), ("Pinned", "(pinned=1 OR snippet=1)"), ("Snippets", "snippet=1"), ("Images", "thumb IS NOT NULL"))
@@ -847,7 +853,7 @@ class Window(QWidget):
                 return default
         self.max_items = number("history_size", MAX_ITEMS, 100, MAX_ITEMS)
         self.max_bytes = number("max_entry_mb", MAX_ENTRY_MB, 1, 200) * 1024 * 1024
-        # shortcut: the macOS hotkey is fixed (key code check in hotkey_mac), parse the setting there if needed
+        # shortcut: the macOS hotkey is fixed (key code in hotkey_mac), parse the setting there if needed
         self.hotkey_spec = HOTKEY if MAC else s.value("hotkey", HOTKEY, type=str)
         self.skip_secrets = s.value("skip_secrets", True, type=bool)  # S1
         self.open_at = "last" if s.value("open_at", "mouse", type=str) == "last" else "mouse"  # P1
@@ -1361,6 +1367,8 @@ class Window(QWidget):
         self.search.setFocus()
 
     def show_front(self):
+        if MAC and QApplication.platformName() == "cocoa":  # not in the offscreen selftest
+            update_paste(self)  # may have been allowed or taken away in System Settings meanwhile
         notes = [self.notice] if self.notice else []  # S6: locked history or a history moved aside
         notes += [PASTE_HINT] if self.send_paste is None else []  # P7
         self.hint.setText("\n".join(notes))
@@ -1430,95 +1438,86 @@ def paste_in_terminal():
 
 
 def hotkey_mac(win):
-    """macOS: CGEventTap that swallows the hotkey, and CGEvent paste, both on the main thread.
+    """macOS: registers Cmd+Shift+V with the system (Carbon, on the main thread). It needs no permission, because the
+    app never sees other keys, and the front app does not get the hotkey (many use Cmd+Shift+V themselves).
 
     pynput is not used here: its listener thread and controller query the keyboard layout
-    concurrently, which crashed Python (segfault in keycode_context). The tap swallows the
-    hotkey because many apps use Cmd+Shift+V themselves (paste and match style)."""
+    concurrently, which crashed Python (segfault in keycode_context)."""
+    import ctypes
+    from ctypes import POINTER, byref, c_int32, c_uint32, c_ulong, c_void_p
+    carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+
+    class Pair(ctypes.Structure):  # EventTypeSpec (class, kind) and EventHotKeyID (signature, id)
+        _fields_ = [("first", c_uint32), ("second", c_uint32)]
+    callback = ctypes.CFUNCTYPE(c_int32, c_void_p, c_void_p, c_void_p)
+    carbon.GetApplicationEventTarget.argtypes = []
+    carbon.GetApplicationEventTarget.restype = c_void_p
+    carbon.InstallEventHandler.argtypes = [c_void_p, callback, c_ulong, POINTER(Pair), c_void_p, POINTER(c_void_p)]
+    carbon.RegisterEventHotKey.argtypes = [c_uint32, c_uint32, Pair, c_void_p, c_uint32, POINTER(c_void_p)]
+
+    @callback
+    def on_hotkey(call, event, data):
+        QTimer.singleShot(0, win.popup)
+        return 0
+    target, handler, registered = carbon.GetApplicationEventTarget(), c_void_p(), c_void_p()
+    pressed = Pair(0x6B657962, 5)  # kEventClassKeyboard "keyb", kEventHotKeyPressed
+    status = carbon.InstallEventHandler(target, on_hotkey, 1, byref(pressed), None, byref(handler))
+    if status:
+        raise RuntimeError(f"InstallEventHandler: error {status}")
+    win.hotkey_parts = on_hotkey  # keep it alive: macOS calls it
+    # cmdKey 0x100 + shiftKey 0x200; the id is any pair unique in this app
+    status = carbon.RegisterEventHotKey(MAC_KEY_V, 0x300, Pair(0x436C6970, 1), target, 0, byref(registered))
+    if status:
+        raise RuntimeError(f"RegisterEventHotKey: error {status}")
+
+
+def paste_mac():
+    """macOS: sends Cmd+V. Without the permission (mac_permission) macOS drops it silently."""
     import Quartz
-    # shortcut: key code 9 is the V key on QWERTY/QWERTZ, map it via the layout for Dvorak & co.
-    key_v = 9
-    mods = (Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskShift
-            | Quartz.kCGEventFlagMaskAlternate | Quartz.kCGEventFlagMaskControl)
-    wanted = Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskShift
-
-    def on_event(proxy, event_type, event, refcon):
-        if event_type in (Quartz.kCGEventTapDisabledByTimeout, Quartz.kCGEventTapDisabledByUserInput):
-            Quartz.CGEventTapEnable(tap, True)  # macOS switches slow taps off
-            return event
-        try:
-            if (Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode) == key_v
-                    and Quartz.CGEventGetFlags(event) & mods == wanted):
-                if not Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventAutorepeat):
-                    # Deferred: the tap blocks all keyboard input until it returns.
-                    QTimer.singleShot(0, win.popup)
-                return None  # swallowed: the front app does not see the hotkey
-        except Exception:
-            log.exception("Keyboard tap failed")  # an exception escaping into pyobjc could kill the app
-        return event
-
-    tap = Quartz.CGEventTapCreate(Quartz.kCGSessionEventTap, Quartz.kCGHeadInsertEventTap,
-                                  Quartz.kCGEventTapOptionDefault, Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown),
-                                  on_event, None)
-    if tap is None:  # permission_window() asks for the permissions
-        raise RuntimeError("no Accessibility permission. Allow it in System Settings > Privacy & Security > "
-                           "Accessibility (and Input Monitoring) for the program that runs Python, "
-                           "quit that program completely and start again")
-    source = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
-    Quartz.CFRunLoopAddSource(Quartz.CFRunLoopGetMain(), source, Quartz.kCFRunLoopCommonModes)
-    Quartz.CGEventTapEnable(tap, True)
-    win.key_tap = (tap, source, on_event)  # keep them alive
-
-    def send_paste():
-        for down in (True, False):
-            event = Quartz.CGEventCreateKeyboardEvent(None, key_v, down)
-            Quartz.CGEventSetFlags(event, Quartz.kCGEventFlagMaskCommand)
-            Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
-    return send_paste
+    for down in (True, False):
+        event = Quartz.CGEventCreateKeyboardEvent(None, MAC_KEY_V, down)
+        Quartz.CGEventSetFlags(event, Quartz.kCGEventFlagMaskCommand)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
 
 
 def start_hotkey(win):
-    """Sets up the global hotkey and the paste keystroke. Returns False in clipboard-only mode."""
+    """Sets up the global hotkey and the paste keystroke (win.send_paste, None: the user pastes). Returns False if the
+    hotkey does not work."""
+    win.send_paste = None
     try:
-        win.send_paste = hotkey_mac(win) if MAC else hotkey_pynput(win)
+        if MAC:
+            hotkey_mac(win)  # works without the permission, which is only for pasting
+            log.info("Direct paste: %s", "allowed" if update_paste(win) else "missing")
+        else:
+            win.send_paste = hotkey_pynput(win)
     except Exception as e:  # library missing, no X display reachable, or invalid hotkey setting
-        win.send_paste = None
         log.warning("Global hotkey %s unavailable, open the window from the tray icon: %s", win.hotkey_spec, e)
         return False
     log.info("Global hotkey %s active", win.hotkey_spec)
     return True
 
 
-PERMISSIONS = (("Accessibility", "Privacy_Accessibility"), ("Input Monitoring", "Privacy_ListenEvent"))  # O9
-
-
-def mac_permissions(request=False):
-    """O9: whether macOS allows (Accessibility, Input Monitoring) for this program. request=True also asks for the
-    missing ones: macOS shows its prompts and adds the program to the lists in System Settings."""
+def mac_permission(request=False):
+    """O9: whether macOS lets this program send Cmd+V. request=True also asks for it: macOS shows its prompt.
+    shortcut: since macOS 27.3 this is also True if the user allowed single apps only, and pasting into others is
+    dropped silently; query the front app (AXUIElement) before pasting if users stumble over it."""
     import ctypes
     import objc
     from Foundation import NSDictionary
     lib = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
-    for name in ("AXIsProcessTrustedWithOptions", "CGPreflightListenEventAccess", "CGRequestListenEventAccess"):
-        getattr(lib, name).restype = ctypes.c_bool
+    lib.AXIsProcessTrustedWithOptions.restype = ctypes.c_bool
     lib.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
     options = NSDictionary.dictionaryWithDictionary_({"AXTrustedCheckOptionPrompt": request})
-    accessibility = lib.AXIsProcessTrustedWithOptions(objc.pyobjc_id(options))
-    listening = lib.CGPreflightListenEventAccess()
-    if request and not listening:
-        lib.CGRequestListenEventAccess()
-    return accessibility, listening
+    return lib.AXIsProcessTrustedWithOptions(objc.pyobjc_id(options))
 
 
-def hotkey_alive(win):
-    """O9 macOS: True if the hotkey works. macOS switches the tap off when Accessibility is taken away; this switches
-    it on again."""
-    tap = getattr(win, "key_tap", None)
-    if win.send_paste is None or tap is None:
-        return win.send_paste is not None
-    import Quartz
-    Quartz.CGEventTapEnable(tap[0], True)
-    return bool(Quartz.CGEventTapIsEnabled(tap[0]))
+def update_paste(win, check=mac_permission):
+    """macOS: switches direct paste on or off as the permission says and returns it."""
+    allowed = check()
+    if allowed != (win.send_paste is not None):
+        log.info("Direct paste changed to %s", "allowed" if allowed else "missing")
+    win.send_paste = paste_mac if allowed else None
+    return allowed
 
 
 def restart_command(db=None):
@@ -1531,11 +1530,11 @@ def restart_command(db=None):
     return ["open", "-n", bundle] + (["--args"] + command[1:] if command[1:] else [])
 
 
-def permission_window(win, only_missing=False, check=mac_permissions, start=start_hotkey):
-    """O9 macOS: both permissions with their status and a button to their settings page. The status refreshes every 2 s
-    and the hotkey starts once it is allowed. only_missing: opens only if one is missing (at start). Returns True if
-    it is open. Not modal: the picker stays usable."""
-    if only_missing and all(check()):
+def permission_window(win, only_missing=False, check=mac_permission):
+    """O9 macOS: the permission for direct paste with its status and a button to its settings page. The status
+    refreshes every 2 s and switches direct paste on or off. only_missing (at start): opens only if it is missing and
+    the user has not switched the window off. Returns True if it is open. Not modal: the picker stays usable."""
+    if only_missing and (check() or not win.settings.value("ask_permission", True, type=bool)):
         return False
     if win.permissions is not None:
         win.permissions.reject()  # stops its timer
@@ -1543,18 +1542,19 @@ def permission_window(win, only_missing=False, check=mac_permissions, start=star
     dialog.setWindowTitle("Clipboard permissions")
     form = QFormLayout(dialog)
     who = "Clipboard" if getattr(sys, "frozen", False) else "the program that runs Clipboard (e.g. Terminal)"
-    form.addRow(QLabel(f"macOS must allow both permissions for {who}. Without them the hotkey Cmd+Shift+V does "
-                       "nothing and entries only go to the clipboard.", wordWrap=True))
-    labels = []
-    for title, page in PERMISSIONS:
-        button = QPushButton("Open settings")
-        button.setAccessibleName(f"Open settings for {title}")
-        button.clicked.connect(lambda _, page=page: subprocess.Popen(
-            ["open", f"x-apple.systempreferences:com.apple.preference.security?{page}"]))
-        labels.append(QLabel(objectName=title))
-        form.addRow(labels[-1], button)
+    form.addRow(QLabel(f"macOS must allow {who} to paste into other apps. This is optional: without it the hotkey "
+                       "Cmd+Shift+V still works, you select an entry and press Cmd+V yourself.", wordWrap=True))
+    paste, button = QLabel(objectName="paste"), QPushButton("Open settings")
+    # not verified on macOS 27.3: it may open the page "Accessibility" there, so the text below names the right one
+    button.clicked.connect(lambda: subprocess.Popen(
+        ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]))
+    form.addRow(paste, button)
     state = QLabel(wordWrap=True, objectName="state")
     form.addRow(state)
+    ask = QCheckBox("Show this window at start while it is missing",
+                    checked=win.settings.value("ask_permission", True, type=bool))
+    ask.toggled.connect(lambda on: win.settings.setValue("ask_permission", on))
+    form.addRow(ask)
     buttons = QDialogButtonBox()
     restart = buttons.addButton("Restart Clipboard", QDialogButtonBox.ButtonRole.ActionRole)
     later = buttons.addButton("Later", QDialogButtonBox.ButtonRole.RejectRole)
@@ -1568,30 +1568,28 @@ def permission_window(win, only_missing=False, check=mac_permissions, start=star
     last = []
 
     def update():
-        allowed = check()
+        allowed = update_paste(win, check)
         if last == [allowed]:
             return
         last[:] = [allowed]
-        log.info("Permissions: Accessibility %s, Input Monitoring %s", *("allowed" if a else "missing" for a in allowed))
-        for (title, _), label, ok in zip(PERMISSIONS, labels, allowed):
-            label.setText(f"{'✓' if ok else '✗'} {title}: {'allowed' if ok else 'missing'}")
-        if allowed[0] and win.send_paste is None:  # the hotkey needs Accessibility; a second tap would double it
-            start(win)
-        if all(allowed) and hotkey_alive(win):
-            state.setText("All set: Cmd+Shift+V is active.")
-        elif all(allowed):
-            state.setText("Both are allowed, but the hotkey does not work yet: restart Clipboard.")
-        else:
-            state.setText("Switch Clipboard on in both lists. If it is on there but still missing here, restart "
-                          "Clipboard. If that does not help, e.g. after an update, remove it from the list with the "
-                          "minus button and add it again, or run mac-permissions.sh --fix (see README)."
-                          .replace("Switch Clipboard", f"Switch {who}"))
-        later.setText("Close" if all(allowed) else "Later")
+        paste.setText("✓ Direct paste: allowed" if allowed else "✗ Direct paste: missing")
+        state.setText(
+            "Direct paste is on. If you allowed single apps only, it works just there; elsewhere press Cmd+V. If it "
+            "does not work at all, restart Clipboard." if allowed else
+            f"In System Settings > Privacy & Security, add {who} with + or switch it on in the list\n"
+            "• System & App Protection Override (macOS 27.3 or later)\n"
+            "• Device Control and Data Access (macOS 27.0 to 27.2)\n"
+            "• Accessibility (macOS 26 or older)\n"
+            "If the button opens another page, go back to Privacy & Security and choose the one above.\n"
+            "On 27.3, \"Choose Apps\" limits it to the apps you pick; the full override lets it control the whole Mac.\n"
+            "If it is on there but missing here, restart Clipboard. If that does not help, e.g. after an update, "
+            "remove it with the minus button and add it again (see README).")
+        later.setText("Close" if allowed else "Later")
     timer = QTimer(dialog, interval=2000, timeout=update)
     dialog.finished.connect(timer.stop)
     update()
     timer.start()
-    if not all(last[0]) and MAC:
+    if not last[0] and MAC:
         check(request=True)
     if ns_app():
         ns_app().activateIgnoringOtherApps_(True)
@@ -2646,27 +2644,42 @@ def selftest(app):
     win.save_image(win.find(mixed))
     assert "no image" in win.hint.text()
 
-    # O9: the window follows the permissions and starts the hotkey once; on macOS the system functions must answer
+    # P1 macOS: the system accepts the hotkey without a permission, and its event opens the picker
     if MAC:
-        assert [type(value) for value in mac_permissions()] == [bool, bool]
-    state, starts, paste_stub = [False, False], [], win.send_paste
-    check = lambda request=False: tuple(state)
+        assert type(mac_permission()) is bool
+        hotkey_mac(win)
+        import ctypes
+        carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+        carbon.GetApplicationEventTarget.restype = ctypes.c_void_p
+        carbon.CreateEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_double,
+                                       ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+        carbon.SendEventToEventTarget.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        event = ctypes.c_void_p()
+        assert carbon.CreateEvent(None, 0x6B657962, 5, 0, 0, ctypes.byref(event)) == 0
+        win.hide()
+        assert carbon.SendEventToEventTarget(event, carbon.GetApplicationEventTarget()) == 0
+        QTest.qWait(100)
+        assert win.isVisible(), "the hotkey opens the picker"
 
-    def start(window):
-        starts.append(True)
-        window.send_paste = paste_stub
-    win.send_paste = None
-    assert permission_window(win, True, check, start) and not starts
+    # O9: the window follows the permission and switches direct paste on and off; it can be switched off at start
+    state, paste_stub = [False], win.send_paste
+    check = lambda request=False: state[0]
+    assert permission_window(win, True, check) and win.send_paste is None
     status = lambda name: win.permissions.findChild(QLabel, name).text()
-    assert "missing" in status("Accessibility") and "both lists" in status("state")
-    state[:] = [True, False]
+    assert "missing" in status("paste") and "Override" in status("state")
+    state[0] = True
     QTest.qWait(2300)
-    assert starts == [True] and "allowed" in status("Accessibility") and "missing" in status("Input Monitoring")
-    state[:] = [True, True]
+    assert "allowed" in status("paste") and win.send_paste is paste_mac
+    assert not permission_window(win, True, check), "nothing missing: no window at start"
+    state[0] = False
     QTest.qWait(2300)
-    assert starts == [True] and "All set" in status("state"), "a second tap would fire the hotkey twice"
+    assert "missing" in status("paste") and win.send_paste is None, "taken away again"
+    win.permissions.findChild(QCheckBox).setChecked(False)
     win.permissions.reject()
-    assert not permission_window(win, True, check, start), "nothing missing: no window at start"
+    assert not permission_window(win, True, check), "switched off at start"
+    assert permission_window(win, False, check), "the tray menu still opens it"
+    win.permissions.reject()
+    win.send_paste = paste_stub
     assert restart_command("h.db") == autostart_command("h.db"), "from source: the same command"
     real_executable = sys.executable
     sys.frozen, sys.executable = True, "/Applications/Clipboard.app/Contents/MacOS/Clipboard"

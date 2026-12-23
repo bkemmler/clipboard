@@ -1,11 +1,15 @@
 # Clipboard
 
 Clipboard history with a global hotkey for Linux (X11), macOS and Windows 11.
-Version 1.3.0 (encrypted history, snippets with placeholders, filter tabs, edit
+Version 1.4.0 (encrypted history, snippets with placeholders, filter tabs, edit
 and paste, paste transformed, text recognition in images; see
 `REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The macOS
 and Windows packages are built by the release workflow; the Windows version is
 not yet tested on a real Windows PC.
+
+> **Mac users:** Clipboard works without any macOS permission; only pasting for
+> you needs one. How to take permissions away again:
+> [macOS: remove the permissions](#macos-remove-the-permissions).
 
 ## Purpose
 
@@ -28,7 +32,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_1.3.0_all.deb
+sudo apt install ./clipboard_1.4.0_all.deb
 ```
 
 apt also installs the recommended `tesseract-ocr` with German and English data
@@ -46,18 +50,14 @@ history and settings stay in your home folder).
    `xattr -dr com.apple.quarantine /Applications/Clipboard.app` in Terminal,
    or start it, then click **Open Anyway** in System Settings > Privacy &
    Security.
-3. Clipboard needs **Accessibility** and **Input Monitoring** (System Settings >
-   Privacy & Security). If one is missing at start, the window **Clipboard
-   permissions** opens: click **Open settings** next to it and switch Clipboard
-   on. The window checks every 2 seconds and turns the hotkey on. If a
-   permission is on but still shown as missing, click **Restart Clipboard**.
-   **Later** closes the window until the next start; **Permissions...** in the
-   tray menu opens it at any time.
-4. After each update macOS treats the app as new: remove Clipboard from both
-   lists with the minus button and allow it again (if that is not enough, see
-   the next section). At the first start after an
-   update macOS also asks whether Clipboard may use its key in the Keychain:
-   enter your login password and click **Always Allow** (see Encryption).
+3. Optional: allow **direct paste** (see the next section). Without it the
+   hotkey Cmd+Shift+V works as well: Enter puts the entry on the clipboard and
+   you press Cmd+V yourself.
+4. After each update macOS treats the app as new: for direct paste, remove
+   Clipboard from the list with the minus button and allow it again. At the
+   first start after an update macOS also asks whether Clipboard may use its
+   key in the Keychain: enter your login password and click **Always Allow**
+   (see Encryption).
 
 **Windows 11 x64** (`Clipboard-<version>-windows.zip`, portable, Python and Qt included):
 
@@ -83,14 +83,72 @@ holds only the program.
   Credential Manager (Windows Credentials).
 - Moving the folder: untick and tick **Start at login** again.
 
-### macOS: "Direct paste is off" after allowing the permissions
+### macOS: allow direct paste
+
+For pasting into the app you were working in, Clipboard sends Cmd+V. macOS must
+allow that in System Settings > Privacy & Security. The page has a different
+name in each version:
+
+| macOS         | Page                                                                 |
+|---------------|----------------------------------------------------------------------|
+| 27.3 or later | **System & App Protection Override** (the page **Accessibility** is only for assistive apps there and does not list Clipboard) |
+| 27.0 to 27.2  | **Device Control and Data Access**                                   |
+| 26 or older   | **Accessibility**                                                    |
+
+If the permission is missing at start, the window **Clipboard permissions**
+opens. Click **Open settings**, add Clipboard with the plus button or switch it
+on. The window checks every 2 seconds and turns direct paste on; without the
+window Clipboard checks each time the picker opens. If it is on but
+still shown as missing, click **Restart Clipboard**. To work without direct
+paste, untick **Show this window at start while it is missing**;
+**Permissions...** in the tray menu opens the window at any time.
+
+On macOS 27.3 or later you choose how much Clipboard may do:
+
+- **Choose Apps** (recommended by Apple): only the apps you pick. Direct paste
+  works just in these; in others macOS drops the keystroke without a message,
+  the entry is on the clipboard and you press Cmd+V yourself. Clipboard cannot
+  tell the difference and shows "allowed" in both cases.
+- **Bypass System Protections**: works in every app, but gives Clipboard broad
+  control over the Mac. macOS warns about it and asks for your password.
+
+Details: [Apple Support](https://support.apple.com/en-us/149699). Not yet tested
+on a Mac with version 1.4.0.
+
+### macOS: remove the permissions
+
+1. Quit Clipboard from the menu bar icon (**Quit**).
+2. Run this in Terminal while Clipboard is still in **Applications**:
+
+   ```bash
+   tccutil reset All io.github.bkemmler.clipboard
+   ```
+
+3. Look in System Settings > Privacy & Security. If Clipboard is still listed,
+   select it and click the minus button:
+   - **System & App Protection Override** (macOS 27.3 or later), **Device
+     Control and Data Access** (27.0 to 27.2) or **Accessibility** (26 or older)
+   - **Input Monitoring**: only used by version 1.3.0 and older. Since 1.4.0
+     Clipboard does not need it, you can always remove it.
+
+Clipboard keeps working without direct paste. At the next start it asks again;
+untick **Show this window at start while it is missing** to stop that. If you
+ran Clipboard from source, the entry is the program that started it (e.g.
+Terminal): remove it by hand and only if nothing else needs it.
+
+`bash mac-permissions.sh --remove` does steps 1 and 2 (download: next section).
+
+### macOS: "Direct paste is off" after allowing it
 
 The script `mac-permissions.sh` in this repository runs the checks and the fix
-below. Without a parameter it only checks; `--fix` quits Clipboard, resets its
-permissions, removes the quarantine, starts it, waits while you allow both
-permissions, restarts it and checks again. It prints OK or PROBLEM per check,
-exits with 1 if a problem is left and appends its output to
-`~/Library/Logs/clipboard-permissions.log`.
+below. It prints OK or PROBLEM per check, exits with 1 if a problem is left and
+appends its output to `~/Library/Logs/clipboard-permissions.log`.
+
+| Parameter  | Effect                                                                  |
+|------------|-------------------------------------------------------------------------|
+| (none)     | Only checks. Direct paste switched off counts as INFO, not as a problem. The state comes from the log, so it is that of the last run of Clipboard. |
+| `--fix`    | Quits Clipboard, resets its permissions, removes the quarantine, starts it, waits while you allow direct paste, restarts it and checks again. |
+| `--remove` | Quits Clipboard and removes all its permissions.                        |
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/bkemmler/clipboard/main/mac-permissions.sh
@@ -100,15 +158,14 @@ curl -fsSLO https://raw.githubusercontent.com/bkemmler/clipboard/main/mac-permis
 bash mac-permissions.sh --fix
 ```
 
-The manual way: if the picker still shows "Direct paste is off" and
-Cmd+Shift+V does nothing, the log has the line
-`Global hotkey <cmd>+<shift>+v unavailable`:
+The manual way: if the picker still shows "Direct paste is off", the log has the
+line `Direct paste: missing`:
 
 ```bash
-tail -n 3 ~/Library/Application\ Support/Clipboard/clipboard.log
+tail -n 5 ~/Library/Application\ Support/Clipboard/clipboard.log
 ```
 
-Common causes: the Accessibility entry still belongs to an older build (the
+Common causes: the entry in the list still belongs to an older build (the
 switch looks on but no longer applies, because the app is only ad-hoc signed),
 or the app still carries the download quarantine and macOS runs it from a
 hidden copy, for which the permissions do not count. These commands show the
@@ -132,37 +189,28 @@ from `/Applications/Clipboard.app/Contents/MacOS/Clipboard`.
 
 Fix (resets all permissions of Clipboard):
 
-1. Quit Clipboard from the tray icon (**Quit**, closing the window is not
-   enough).
-2. In System Settings > Privacy & Security > **Accessibility** and
-   **Input Monitoring**, select Clipboard and remove it with the minus button.
-   Accessibility is the first item of the list; scroll up if you do not see it.
-3. Reset the permissions and remove the quarantine:
-
-   ```bash
-   tccutil reset All io.github.bkemmler.clipboard
-   ```
+1. Remove the permissions (section above; closing the window is not enough,
+   use **Quit**).
+2. Remove the quarantine:
 
    ```bash
    xattr -dr com.apple.quarantine /Applications/Clipboard.app
    ```
 
-4. Start Clipboard from **Applications**. macOS now asks for Accessibility and
-   Input Monitoring; allow both. If it does not ask, add
-   `/Applications/Clipboard.app` with the plus button on both pages and switch
-   it on.
-5. Quit Clipboard again and start it. The log now shows
-   `Global hotkey <cmd>+<shift>+v active`.
+3. Start Clipboard from **Applications** and allow direct paste again. If
+   Clipboard is not in the list, add `/Applications/Clipboard.app` with the plus
+   button.
+4. Quit Clipboard again and start it. The log now shows
+   `Direct paste: allowed`.
 
-The two settings pages open directly with:
+The settings page opens directly with:
 
 ```bash
 open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 ```
 
-```bash
-open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
-```
+If another page opens, go back to Privacy & Security and choose the page from
+the table above.
 
 ## Requirements (running from source)
 
@@ -179,14 +227,10 @@ open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEven
     `%USERPROFILE%\venvs\clipboard\Scripts\pip install PyQt6 pynput cryptography keyring winrt-runtime winrt-Windows.Foundation winrt-Windows.Foundation.Collections winrt-Windows.Globalization winrt-Windows.Graphics.Imaging winrt-Windows.Media.Ocr winrt-Windows.Storage.Streams`
     (the `winrt-` packages are only needed for text recognition), start with
     `%USERPROFILE%\venvs\clipboard\Scripts\pythonw clipboard.py`
-- macOS: allow **Accessibility** and **Input Monitoring** in System Settings >
-  Privacy & Security for the program that starts Python (Terminal, iTerm, ...),
-  then restart the app. Without it the hotkey does nothing and Enter only puts
-  the entry on the clipboard; the window shows a hint and the log says so. On a
-  start without permission the permission window opens and the app asks macOS,
-  which shows its prompts and adds the right program to both lists; switch it
-  on there. If the window still shows it as missing, quit that program
-  completely (Cmd+Q) and start again.
+- macOS, only for direct paste: allow the program that starts Python (Terminal,
+  iTerm, ...) on the page named under "macOS: allow direct paste". Every script
+  started from that program then has the same right. If the window still shows
+  it as missing, quit that program completely (Cmd+Q) and start again.
 
 ## Usage
 
@@ -207,7 +251,7 @@ the app (and `--db` if given), and removes it when you untick it. After moving
 the script, the virtual environment or the app, untick and tick it again.
 Windows from source: the entry starts the Python it was set with; with
 `python.exe` a console window opens at login, so set it from `pythonw.exe`. The window also opens after login. macOS: started at login,
-Python itself may need the Accessibility permission (not tested yet).
+Python itself may need the permission for direct paste (not tested yet).
 
 ### Picker
 
@@ -378,7 +422,7 @@ stores it, Esc cancels. An empty text is refused with a message.
 | Pause recording  | Stops recording until switched off again, also across restarts. The tray icon shows a pause symbol. |
 | Clear history    | After one confirmation, removes all entries except the pinned ones.      |
 | Settings...      | Opens the settings dialog (see above).                                   |
-| Permissions...   | macOS only: shows whether both permissions are allowed, with buttons to the settings pages. |
+| Permissions...   | macOS only: shows whether direct paste is allowed, with a button to the settings page. |
 | Quit             | Stops the app.                                                           |
 
 ## Parameters
@@ -412,6 +456,7 @@ only, never the content). It rotates at 1 MB and keeps three old files
 | `skip_secrets` | `true` (default) skips content marked as secret.           |
 | `open_at`      | `mouse` (default) or `last`.                               |
 | `geometry`     | Last position and size of the picker (with `open_at=last`). |
+| `ask_permission` | macOS: `true` (default) shows the permission window at start while direct paste is not allowed. |
 
 Values outside the range are clamped; a value that is not a number falls back
 to the default (log warning). Edit the file only with the app stopped.
@@ -490,10 +535,10 @@ clipboard anyway.
   without hotkey (log warning); the tray icon still opens the window.
 - Linux: the hotkey is observed, not exclusively grabbed, so the active app
   and the desktop also see Super+V.
-- macOS: hotkey and paste use the system APIs (CGEventTap, CGEvent) on the
-  main thread; pynput crashed there. The tap swallows Cmd+Shift+V, so apps
-  that use it themselves (paste and match style) no longer get it while
-  Clipboard runs. Hotkey and paste use the key code of V on QWERTY/QWERTZ
+- macOS: hotkey and paste use the system APIs (RegisterEventHotKey, CGEvent) on
+  the main thread; pynput crashed there. Clipboard sees only its own hotkey, no
+  other keys. Apps that use Cmd+Shift+V themselves (paste and match style) no
+  longer get it while Clipboard runs. Hotkey and paste use the key code of V on QWERTY/QWERTZ
   layouts.
 - macOS: the clipboard is polled twice a second, because macOS has no change
   notification for background apps.
@@ -524,8 +569,8 @@ the self-test; if that fails, the real recognition test is skipped. The tag must
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v1.3.0
-git push origin v1.3.0
+git tag v1.4.0
+git push origin v1.4.0
 ```
 
 Watch the run under **Actions** on GitHub. The scripts also work locally and

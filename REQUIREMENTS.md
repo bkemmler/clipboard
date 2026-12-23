@@ -1,7 +1,8 @@
 # Clipboard - Requirements Specification
 
-Version 2.3, 2026-12-22. Status: agreed. Implementation status as of
-Clipboard 1.3.0. New in 2.3: Linux terminals get Ctrl+Shift+V (P7, was wish
+Version 2.4, 2026-12-23. Status: agreed. Implementation status as of
+Clipboard 1.4.0. New in 2.4: the macOS hotkey needs no permission, only direct
+paste does (P7, O9). New in 2.3: Linux terminals get Ctrl+Shift+V (P7, was wish
 W7), paste transformed (P19), open links and files (P20), save an image (P21),
 the macOS permission window (O9), new wishes W11 to W13.
 New in 2.2: Windows 11 is a must platform (O8, was wish W1),
@@ -28,7 +29,7 @@ any earlier entry with a few keystrokes.
 | Language    | Application UI and all documents in English. |
 | Must        | Debian 13 with X11 (Cinnamon); macOS 13 or newer on Apple Silicon; Windows 11 x64 as a portable application (since 2.2). |
 | Out of scope | Linux on Wayland; Windows 10 and Windows on ARM; synchronisation between machines. |
-| Technology  | Python 3, PyQt6, SQLite, plus one helper library for the global hotkey and simulated paste (pynput on Linux and Windows, Quartz on macOS). One script for all platforms. |
+| Technology  | Python 3, PyQt6, SQLite, plus one helper library for the global hotkey and simulated paste (pynput on Linux and Windows; on macOS the system APIs: Carbon hotkey, Quartz events). One script for all platforms. |
 | Predecessor | Prototype `cliphistory.py` 0.1.0. Its database is not migrated. |
 
 ## 3. Terms
@@ -90,7 +91,7 @@ line; accepted by the author.
 | P4  | Shift+Enter pastes the entry as plain text without formatting. | Paste a formatted entry into a word processor with Shift+Enter; no formatting arrives. | ✅ ⬜ ⬜ |
 | P5  | Alt+1 to Alt+9 directly paste the entry at that position. | Alt+2 pastes the second visible entry. | ✅ ⬜ ⬜ |
 | P6  | Delete removes the selected entry. | Press Delete; the entry disappears and stays gone after a restart. | ✅ ⬜ ⬜ |
-| P7  | If direct paste is not possible, the entry is only placed on the clipboard and the user pastes manually. This applies on macOS without the Accessibility permission (the application shows a hint how to grant it). Linux terminals get Ctrl+Shift+V instead of Ctrl+V (since 2.3, was wish W7): the active window is recognized by its window class from a fixed list, without a setting. Terminals inside other programs (e.g. VS Code) and terminals that do not know Ctrl+Shift+V (xterm) are not on the list; there the user pastes manually. On Windows, applications running as administrator receive neither the hotkey nor the paste keystroke (UIPI); this is an accepted limit, documented in the README. | Revoke the permission on macOS, select an entry; a hint is shown and Cmd+V pastes the entry. Linux: with GNOME Terminal active, hotkey, Enter; the text arrives. | ✅ ⬜ ⬜ (terminals 🟡 – –) |
+| P7  | If direct paste is not possible, the entry is only placed on the clipboard and the user pastes manually. This applies on macOS without the permission for direct paste (the application shows a hint how to grant it); the hotkey works without any permission (since 2.4). If the user allowed single apps only (macOS 27.3 or later), macOS drops the keystroke in all others without a message; accepted limit, documented in the README. Linux terminals get Ctrl+Shift+V instead of Ctrl+V (since 2.3, was wish W7): the active window is recognized by its window class from a fixed list, without a setting. Terminals inside other programs (e.g. VS Code) and terminals that do not know Ctrl+Shift+V (xterm) are not on the list; there the user pastes manually. On Windows, applications running as administrator receive neither the hotkey nor the paste keystroke (UIPI); this is an accepted limit, documented in the README. | Remove all permissions on macOS and restart: Cmd+Shift+V opens the picker, a hint is shown, and after Enter Cmd+V pastes the entry. Linux: with GNOME Terminal active, hotkey, Enter; the text arrives. | ✅ ⬜ ⬜ (terminals 🟡 – –) |
 | P8  | The list shows one line per entry: start of the text or thumbnail with dimensions, a type icon, and the time of capture. | Visual check with text, image, file and raw entries. | ✅ ⬜ ⬜ |
 | P9  | A preview pane next to the list shows the selected entry completely: text scrollable, image fitted, file paths for files, the list of formats for application-specific data. | Select one entry of each kind. | ✅ ⬜ ⬜ |
 | P10 | The history window remains reachable from the tray icon (menu bar icon on macOS, notification area on Windows). On macOS the application runs without a Dock icon where possible; a Dock icon is acceptable in version 1. | Open the window from the tray on all platforms. | ✅ ⬜ ⬜ |
@@ -171,7 +172,7 @@ author tests the zip on Windows 11.
 | O6  | The picker opens without noticeable delay; guide value below 0.3 seconds with a full history. | Measure with 500 entries. | 🟡 ⬜ ⬜ |
 | O7  | When idle the application uses no noticeable CPU; guide value below 1 %. | Observe in the system monitor for one minute on all platforms. | 🟡 ⬜ ⬜ |
 | O8  | Windows 11 x64 portable build (since 2.2, was wish W1): GitHub Actions builds `Clipboard-<version>-windows.zip` with the folder `Clipboard\` (no version in the name) containing `Clipboard.exe`, after the self-test passed on a Windows runner. No installer, no Start menu entry, not signed (the README explains the SmartScreen warning, pinning, updating and removal). Only the program is portable: data, settings and log are in `%APPDATA%\Clipboard`, the key in the Windows Credential Manager. Moving the folder needs "Start at login" to be ticked again. | Unzip, start `Clipboard.exe` past SmartScreen, copy and paste with Win+Alt+V; replace the folder with a newer zip, the history is still there. | – – ⬜ |
-| O9  | macOS permissions (since 2.3): every start checks Accessibility and Input Monitoring. If one is missing, a window lists both with their status and a button to the settings page of each, and macOS is asked for the missing ones, so that the application appears in both lists. The status refreshes every 2 seconds; once allowed, hotkey and direct paste start without a restart. "Restart Clipboard" covers the case that macOS applies a permission only to a new start. "Later" closes the window until the next start; the tray menu entry "Permissions..." (macOS only) opens it at any time. | Remove both permissions, start: the window opens, allow both: the status changes to allowed and Cmd+Shift+V works. Start again: no window. | – ⬜ – |
+| O9  | macOS permission (since 2.3, one instead of two since 2.4): every start checks the permission for direct paste. If it is missing, a window shows its status, a button to the settings page and the name of the page for each macOS version (27.3: System & App Protection Override, 27.0: Device Control and Data Access, 26: Accessibility), and macOS is asked for it. The status refreshes every 2 seconds; once allowed, direct paste starts without a restart. "Restart Clipboard" covers the case that macOS applies it only to a new start. A checkbox switches the window off at start; the tray menu entry "Permissions..." (macOS only) opens it at any time. The README and `mac-permissions.sh --remove` say how to remove the permissions. | Remove the permission, start: the window opens, allow it: the status changes to allowed and Enter pastes. Start again: no window. Remove it, untick the checkbox, start: no window. | – ⬜ – |
 
 Notes on 🟡 (Debian):
 
@@ -191,8 +192,10 @@ Notes on 🟡 (Debian):
 - O7: measured without a display: 0.004 % CPU over 30 s idle. Not observed in
   the system monitor.
 - O9: the self-test covers the window with a stub for the permission check, and
-  on the macOS runner that the system functions answer. Whether macOS reports a
-  new permission to the running application is only known after a test on a Mac.
+  on the macOS runner that the system function answers and that the hotkey can be
+  registered and opens the picker (with a simulated event). The real key press,
+  and whether macOS reports a new permission to the running application, are only
+  known after a test on a Mac.
 - macOS O7 is at risk: polling may re-encode an image on every poll
   (fix planned with `changeCount`).
 
@@ -204,7 +207,7 @@ not tested on a Mac yet).
 | ID  | Wish |
 |-----|------|
 | W1  | Moved to O8 in 2.2 (data in `%APPDATA%`, not next to the executable). |
-| W2  | 🟡 Packaged macOS application (`.app`), so that the Accessibility permission belongs to the application itself. |
+| W2  | 🟡 Packaged macOS application (`.app`), so that the permission for direct paste belongs to the application itself. |
 | W3  | Exclude selected applications from recording. |
 | W4  | Moved to S6 in 1.4. |
 | W5  | Moved to P13 in 1.5. |
@@ -223,10 +226,10 @@ not tested on a Mac yet).
   into a different application may not work.
 - On macOS the clipboard is polled, because the system offers no change
   notification to background applications.
-- On macOS the Accessibility permission is attached to the Python interpreter
-  while the application runs from source. The packaged app is only ad-hoc
-  signed: macOS warns on the first start and asks for the permissions again
-  after each update. A Developer ID signature would remove both.
+- On macOS the permission for direct paste is attached to the Python interpreter
+  or its terminal while the application runs from source. The packaged app is
+  only ad-hoc signed: macOS warns on the first start and asks for the permission
+  again after each update. A Developer ID signature would remove both.
 - On Windows the zip is not signed: SmartScreen warns on the first start and
   antivirus programs may flag the PyInstaller executable. Windows running as
   administrator get neither the hotkey nor the paste keystroke (UIPI);
