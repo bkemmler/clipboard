@@ -3,6 +3,8 @@
 
 Version: 1.8.0
 Changelog:
+  1.9.0  2026-12-27  Pinned entries stand out: yellow tint and a yellow star (H3, P12). macOS: install-mac.sh installs and
+                     updates the app with one command (O10).
   1.8.0  2026-12-23  Second hotkey "Paste without formatting" (P26, off until set in the settings): pastes the current
                      clipboard as plain text without opening the picker. The search takes several words, each must occur,
                      in any order, in the name or the text (P2). Snippets: choice lists {input:Name=One|Two} (P24) and
@@ -143,7 +145,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabBar, QToolButton,
                              QVBoxLayout, QWidget)
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 MAX_ITEMS = 500  # H1: default and upper end of the "history_size" setting (100-500)
 # C9: larger entries (all formats together) are skipped with one log line; setting "max_entry_mb" (1-200)
 MAX_ENTRY_MB = 20
@@ -219,6 +221,7 @@ OCR_MISSING = ("Text recognition needs pyobjc-framework-Vision: pip install pyob
                "Text recognition needs tesseract: sudo apt install tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng")
 ID = Qt.ItemDataRole.UserRole
 SNIPPET, STAMP, BADGE = (Qt.ItemDataRole(Qt.ItemDataRole.UserRole + n) for n in (1, 2, 3))  # P12 row parts
+STAR = QColor(245, 180, 0)  # H3: the star of pinned entries, readable on light, dark and selected rows
 ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clipboard.svg")
 STYLE = """
 QLineEdit#search { padding: 6px 10px; border: 1px solid palette(mid); border-radius: 8px; background: palette(base); }
@@ -868,6 +871,14 @@ class Row(QStyledItemDelegate):
         widget = option.widget
         widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)  # background only
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        pinned = self.win.info.get(index.data(ID), (False,))[0]
+        if pinned and not selected:  # a yellow tint, see-through so that it fits light and dark mode
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 193, 7, 45))
+            painter.drawRoundedRect(option.rect, 6, 6)
+            painter.restore()
         main = opt.palette.color(QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text)
         if index.data(Qt.ItemDataRole.ForegroundRole) is not None and not selected:
             main = index.data(Qt.ItemDataRole.ForegroundRole).color()  # H4: missing files in grey
@@ -886,12 +897,15 @@ class Row(QStyledItemDelegate):
             small.setPointSizeF(small.pointSizeF() * 0.9)
         else:  # font given in pixels
             small.setPixelSize(max(1, int(small.pixelSize() * 0.9)))
+        badge = right.translated(0, half)
+        gap = QFontMetrics(small).horizontalAdvance(index.data(BADGE) + "  ") if index.data(BADGE) else 0
         painter.save()
         for font, color, rect, text, align in (
                 (title_font, main, text_rect, index.data(Qt.ItemDataRole.DisplayRole), Qt.AlignmentFlag.AlignLeft),
                 (small, grey, text_rect.translated(0, half), index.data(SNIPPET), Qt.AlignmentFlag.AlignLeft),
                 (small, grey, right, index.data(STAMP), Qt.AlignmentFlag.AlignRight),
-                (small, grey, right.translated(0, half), index.data(BADGE), Qt.AlignmentFlag.AlignRight)):
+                (title_font, STAR, badge.adjusted(0, 0, -gap, 0), "★" if pinned else "", Qt.AlignmentFlag.AlignRight),
+                (small, grey, badge, index.data(BADGE), Qt.AlignmentFlag.AlignRight)):
             painter.setFont(font)
             painter.setPen(color)
             painter.drawText(rect, align | Qt.AlignmentFlag.AlignVCenter,
@@ -1220,7 +1234,7 @@ class Window(QWidget):
             item = QListWidgetItem(title)
             item.setData(SNIPPET, snippet)
             item.setData(STAMP, time.strftime("%H:%M", time.localtime(ts)) if day == today else day)
-            item.setData(BADGE, ("★  " if pinned else "") + (f"{alt}{n + 1}" if n < 9 else ""))
+            item.setData(BADGE, f"{alt}{n + 1}" if n < 9 else "")
             item.setData(ID, item_id)
             item.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
                             + (" - files no longer exist" if missing else ""))
@@ -2852,6 +2866,25 @@ def selftest(app):
     pinned_label = label(count() - 1)
     win.toggle_pin(win.list.currentItem())
     assert top() == pinned_label and win.info[win.list.item(0).data(ID)][0], "pinned entry must be on top"
+    # H3, P12: a pinned row has a yellow star, also when selected, and unselected a tint behind it
+    win.resize(820, 580)
+    row_image = lambda: win.list.viewport().grab(win.list.visualItemRect(win.list.item(0))).toImage()
+    has_star = lambda image: any(abs(c.red() - STAR.red()) + abs(c.green() - STAR.green()) + abs(c.blue() - STAR.blue()) < 40
+                                 for x in range(image.width() // 2, image.width()) for y in range(image.height())
+                                 for c in (image.pixelColor(x, y),))
+    win.list.setCurrentRow(0)
+    assert has_star(row_image()), "yellow star on the selected row"
+    win.refresh(row=1)
+    assert win.list.item(1).isSelected() and not win.list.item(0).isSelected()
+    spot,tinted = (row_image().width() // 2, 4), row_image()
+    color = tinted.pixelColor(*spot)
+    assert has_star(tinted) and color.blue() < color.red(), ("yellow star and tint", has_star(tinted), color.name(), spot)
+    pinned_id = win.list.item(0).data(ID)
+    win.toggle_pin(win.list.item(0))
+    plain_row = win.list.item(next(i for i in range(win.list.count()) if not win.list.item(i).isSelected()))
+    assert not has_star(win.list.viewport().grab(win.list.visualItemRect(plain_row)).toImage()), "no star without a pin"
+    win.toggle_pin(win.find(pinned_id))
+    assert top() == pinned_label
     win.max_items = 100
     for i in range(105):
         save(db, text_md(f"entry {i}", **{"text/html": b"x"}), max_items=win.max_items)

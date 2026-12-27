@@ -1,7 +1,7 @@
 # Clipboard
 
 Clipboard history with a global hotkey for Linux (X11), macOS and Windows 11.
-Version 1.8.0 (encrypted history, snippets with placeholders, input fields,
+Version 1.9.0 (encrypted history, snippets with placeholders, input fields,
 choice lists, export and import, filter tabs, paste several entries, undo delete, edit and paste, paste
 transformed, paste without formatting by hotkey, timed pause, text recognition in images; see `REQUIREMENTS.md`). Developed and tested on Debian 13 (Cinnamon, X11). The macOS
 and Windows packages are built by the release workflow; on a real Windows 11 PC
@@ -32,7 +32,7 @@ https://github.com/bkemmler/clipboard.
 **Debian 13** (`clipboard_<version>_all.deb`, uses the Debian Python and Qt packages):
 
 ```bash
-sudo apt install ./clipboard_1.8.0_all.deb
+sudo apt install ./clipboard_1.9.0_all.deb
 ```
 
 apt also installs the recommended `tesseract-ocr` with German and English data
@@ -42,7 +42,32 @@ Then start **Clipboard** from the menu or run `clipboard`. Updates: install the
 newer `.deb` the same way. Remove with `sudo apt remove clipboard` (your
 history and settings stay in your home folder).
 
-**macOS on Apple Silicon** (`Clipboard-<version>.dmg`, Python and Qt included):
+**macOS on Apple Silicon** (Python and Qt included): run this in Terminal, for
+the first installation and for every update:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bkemmler/clipboard/main/install-mac.sh | bash
+```
+
+The script `install-mac.sh` has no parameters. It downloads the latest release,
+checks the app, quits a running Clipboard, replaces the app in **Applications**
+and starts it. macOS does not block the first start, because the download
+quarantine is only set by browsers and the like. If something fails, the
+installed version stays; history and settings are never touched. If the latest
+version is already installed, it does nothing. Log:
+`~/Library/Logs/clipboard-install.log`. Not yet tested on a real Mac.
+
+What macOS still asks for after an update, because it treats the app as new:
+
+- The Keychain asks whether Clipboard may use its key: enter your login password
+  and click **Always Allow** (see Encryption).
+- Direct paste (optional) must be allowed again. The script has already reset the
+  old permission, the window **Clipboard permissions** leads to the settings page.
+
+If the script says that replacing the app was refused, allow Terminal in System
+Settings > Privacy & Security > **App Management** and run it again.
+
+**macOS by hand** (`Clipboard-<version>.dmg`):
 
 1. Open the `.dmg` and drag **Clipboard** onto **Applications**.
 2. The app is not signed by a registered Apple developer, so macOS blocks the
@@ -255,7 +280,7 @@ Python itself may need the permission for direct paste (not tested yet).
 
 ### Picker
 
-The left side lists the entries: pinned entries (bold, ★) first, then the
+The left side lists the entries: pinned entries (yellow background and yellow ★) first, then the
 history, newest first. Each entry has two lines: on top in bold its name (if
 renamed) or the first line of the text, below in grey more of the text, the
 image size or the file paths. On the left is a thumbnail or a type icon, on the
@@ -699,8 +724,8 @@ the self-test; if that fails, the real recognition test is skipped. The tag must
 `clipboard.py`, otherwise the run stops.
 
 ```bash
-git tag v1.8.0
-git push origin v1.8.0
+git tag v1.9.0
+git push origin v1.9.0
 ```
 
 Watch the run under **Actions** on GitHub. The scripts also work locally and
