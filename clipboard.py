@@ -120,6 +120,7 @@ import hmac
 import json
 import logging
 import logging.handlers
+import math
 import os
 import plistlib
 import re
@@ -135,9 +136,9 @@ import keyring
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from PyQt6.QtCore import (QBuffer, QByteArray, QDir, QEvent, QIODevice, QItemSelectionModel, QMimeData, QMimeDatabase,
-                          QPoint, QRect, QSaveFile, QSettings, QSignalBlocker, QSize, QStandardPaths, Qt, QTimer, QUrl, pyqtSignal)
+                          QPoint, QPointF, QRect, QSaveFile, QSettings, QSignalBlocker, QSize, QStandardPaths, Qt, QTimer, QUrl, pyqtSignal)
 from PyQt6.QtGui import (QColor, QCursor, QDesktopServices, QFocusEvent, QFont, QFontMetrics, QIcon, QImage, QKeyEvent,
-                         QKeySequence, QPainter, QPalette, QPixmap, QShortcut)
+                         QKeySequence, QPainter, QPalette, QPixmap, QPolygonF, QShortcut)
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                              QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
@@ -222,6 +223,9 @@ OCR_MISSING = ("Text recognition needs pyobjc-framework-Vision: pip install pyob
 ID = Qt.ItemDataRole.UserRole
 SNIPPET, STAMP, BADGE = (Qt.ItemDataRole(Qt.ItemDataRole.UserRole + n) for n in (1, 2, 3))  # P12 row parts
 STAR = QColor(245, 180, 0)  # H3: the star of pinned entries, readable on light, dark and selected rows
+# Its shape around (0, 0), 14 pixels wide; as the character ★ it would depend on the fonts of the system
+STAR_SHAPE = QPolygonF([QPointF(r * math.sin(n * math.pi / 5), -r * math.cos(n * math.pi / 5))
+                        for n, r in enumerate((7, 3) * 5)])
 ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clipboard.svg")
 STYLE = """
 QLineEdit#search { padding: 6px 10px; border: 1px solid palette(mid); border-radius: 8px; background: palette(base); }
@@ -904,12 +908,16 @@ class Row(QStyledItemDelegate):
                 (title_font, main, text_rect, index.data(Qt.ItemDataRole.DisplayRole), Qt.AlignmentFlag.AlignLeft),
                 (small, grey, text_rect.translated(0, half), index.data(SNIPPET), Qt.AlignmentFlag.AlignLeft),
                 (small, grey, right, index.data(STAMP), Qt.AlignmentFlag.AlignRight),
-                (title_font, STAR, badge.adjusted(0, 0, -gap, 0), "★" if pinned else "", Qt.AlignmentFlag.AlignRight),
                 (small, grey, badge, index.data(BADGE), Qt.AlignmentFlag.AlignRight)):
             painter.setFont(font)
             painter.setPen(color)
             painter.drawText(rect, align | Qt.AlignmentFlag.AlignVCenter,
                              QFontMetrics(font).elidedText(text or "", Qt.TextElideMode.ElideRight, rect.width()))
+        if pinned:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(STAR)
+            painter.drawPolygon(STAR_SHAPE.translated(badge.right() - gap - 7, badge.center().y()))
         painter.restore()
 
     def updateEditorGeometry(self, editor, option, index):
@@ -2876,7 +2884,7 @@ def selftest(app):
     assert has_star(row_image()), "yellow star on the selected row"
     win.refresh(row=1)
     assert win.list.item(1).isSelected() and not win.list.item(0).isSelected()
-    spot,tinted = (row_image().width() // 2, 4), row_image()
+    spot, tinted = (row_image().width() // 2, 4), row_image()
     color = tinted.pixelColor(*spot)
     assert has_star(tinted) and color.blue() < color.red(), ("yellow star and tint", has_star(tinted), color.name(), spot)
     pinned_id = win.list.item(0).data(ID)
