@@ -1,23 +1,26 @@
 #!/bin/bash
-# install-mac.sh 1.0.0 - installs or updates Clipboard.app from the latest GitHub release (macOS, Apple Silicon)
+# install-mac.sh 1.1.0 - installs or updates Clipboard.app from the latest GitHub release (macOS, Apple Silicon)
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/bkemmler/clipboard/main/install-mac.sh | bash
 #
 # Downloads the latest .dmg, checks the app in it, quits a running Clipboard, replaces the one in Applications and
-# starts it. If anything fails, the installed version stays. History and settings are not touched. After an update the
+# starts it. Users without administrator rights get it in the Applications folder of their home folder. If anything fails, the installed version stays. History and settings are not touched. After an update the
 # old permission for direct paste is reset, because macOS no longer applies it to the new version.
 #
 # Exit code 0 when the latest version is installed, 1 otherwise. Output goes to the console and to
 # ~/Library/Logs/clipboard-install.log.
 #
 # Changelog:
+#   1.1.0  2026-12-29  Without administrator rights: installs to ~/Applications instead of stopping.
 #   1.0.0  2026-12-27  First version.
 set -euo pipefail
 
 repo=https://github.com/bkemmler/clipboard
 bundle_id=io.github.bkemmler.clipboard
-apps=/Applications
+shared=/Applications
+apps=$shared
+if [ -d "$HOME/Applications/Clipboard.app" ] || [ ! -w "$shared" ]; then apps=$HOME/Applications; fi
 app=$apps/Clipboard.app
 new=$apps/.Clipboard-new.app  # next to the app, so that the final move is only a rename
 old=$apps/.Clipboard-old.app
@@ -40,16 +43,18 @@ cleanup() {
 main() {  # a function: a download that breaks off must not run half a script
     mkdir -p "$HOME/Library/Logs"
     exec > >(tee -a "$own_log") 2>&1
-    echo "=== $(date '+%Y-%m-%d %H:%M:%S') install-mac.sh 1.0.0"
+    echo "=== $(date '+%Y-%m-%d %H:%M:%S') install-mac.sh 1.1.0"
     [ "$(uname -s)" = Darwin ] || fail "this script is for macOS"
     [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] || fail "Clipboard needs a Mac with Apple Silicon"
-    [ -w "$apps" ] || fail "no write access to $apps, run this as an administrator user (without sudo)"
+    [ "$(id -u)" != 0 ] || fail "run this without sudo"
+    mkdir -p "$apps" || fail "the folder $apps cannot be created"
 
     local url version installed
     url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest") || fail "GitHub cannot be reached"
     version=${url##*/v}
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "no release found at $url"
     installed=$(value "$app" CFBundleShortVersionString)
+    [ -n "$installed" ] || installed=$(value "$shared/Clipboard.app" CFBundleShortVersionString)
     if [ "$installed" = "$version" ]; then
         echo "Clipboard $version is already installed, nothing to do."
         return
@@ -94,6 +99,12 @@ main() {  # a function: a download that breaks off must not run half a script
         echo "  - direct paste: allow it again in the window Clipboard permissions (optional)"
     else
         echo "Installed Clipboard $version. Direct paste is optional, see the window Clipboard permissions."
+    fi
+    echo "The app is in $apps."
+    if [ "$apps" != "$shared" ] && [ -d "$shared/Clipboard.app" ]; then
+        echo "IMPORTANT: an older copy is still in $shared, only an administrator can remove it:"
+        echo "  - drag it from $shared to the Trash, the Finder asks for an administrator"
+        echo "  - if Clipboard starts at login: untick and tick Start at login in its settings, else the old copy starts"
     fi
     open "$app" || fail "Clipboard is installed but did not start, open it from $apps"
 }

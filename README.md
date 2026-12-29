@@ -57,6 +57,13 @@ installed version stays; history and settings are never touched. If the latest
 version is already installed, it does nothing. Log:
 `~/Library/Logs/clipboard-install.log`. Not yet tested on a real Mac.
 
+Without administrator rights (do not use `sudo`) the script installs to the
+folder **Applications** in your home folder (`~/Applications`), and later updates
+stay there. The commands further below that name `/Applications/Clipboard.app`
+then need `~/Applications/Clipboard.app`. If an older copy is left in
+`/Applications`, the script says so: have an administrator remove it, and untick
+and tick **Start at login** once, else the old copy starts at login.
+
 What macOS still asks for after an update, because it treats the app as new:
 
 - The Keychain asks whether Clipboard may use its key: enter your login password

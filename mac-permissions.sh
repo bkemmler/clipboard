@@ -1,5 +1,5 @@
 #!/bin/bash
-# mac-permissions.sh 1.1.0 - checks, repairs and removes the macOS permissions of Clipboard.app
+# mac-permissions.sh 1.2.0 - checks, repairs and removes the macOS permissions of Clipboard.app
 #
 # Usage:
 #   bash mac-permissions.sh            check only: quarantine, signature, running copy, last log lines
@@ -12,12 +12,14 @@
 # console and to ~/Library/Logs/clipboard-permissions.log.
 #
 # Changelog:
+#   1.2.0  2026-12-29  Finds Clipboard in ~/Applications too.
 #   1.1.0  2026-12-23  --remove; Clipboard 1.4.0: only direct paste needs a permission, new page names
 #                      of macOS 27.
 #   1.0.0  2026-12-21  First version.
 set -u
 
 app=/Applications/Clipboard.app
+if [ -d "$HOME/Applications/Clipboard.app" ]; then app=$HOME/Applications/Clipboard.app; fi  # see install-mac.sh
 binary=$app/Contents/MacOS/Clipboard
 bundle_id=io.github.bkemmler.clipboard
 app_log="$HOME/Library/Application Support/Clipboard/clipboard.log"
@@ -26,7 +28,7 @@ problems=0
 
 mkdir -p "$HOME/Library/Logs"
 exec > >(tee -a "$own_log") 2>&1
-echo "=== $(date '+%Y-%m-%d %H:%M:%S') mac-permissions.sh 1.1.0 $*"
+echo "=== $(date '+%Y-%m-%d %H:%M:%S') mac-permissions.sh 1.2.0 $*"
 
 ok() { echo "OK       $*"; }
 info() { echo "INFO     $*"; }
@@ -118,7 +120,7 @@ fix() {
     echo "  macOS 27.0 to 27.2:   Device Control and Data Access"
     echo "  macOS 26 or older:    Accessibility"
     echo "If another page opened: go back to Privacy & Security and choose the one above."
-    echo "If it is not listed: add /Applications/Clipboard.app with the + button."
+    echo "If it is not listed: add $app with the + button."
     echo "If an old Clipboard entry is listed: remove it with - and add the app again."
     read -r -p "Press Enter when it is switched on ... " _
     echo "Restarting Clipboard ..."
